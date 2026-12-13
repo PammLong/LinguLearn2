@@ -1,13 +1,61 @@
-import { database } from "./firebaseConfig";
+import { auth, database } from "./firebaseConfig";
 import {
   ref,
   get,
-  set,
   update,
   onValue,
   runTransaction,
   off,
 } from "firebase/database";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+
+const CEFR_XP_MULTIPLIERS = {
+  A1: 1,
+  A2: 1.2,
+  B1: 1.5,
+  B2: 1.8,
+  C1: 2.2,
+};
+
+export const getCurrentISOWeekKey = (date = new Date()) => {
+  const isoDate = new Date(
+    Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())
+  );
+  const weekday = isoDate.getUTCDay() || 7;
+  isoDate.setUTCDate(isoDate.getUTCDate() + 4 - weekday);
+  const isoYear = isoDate.getUTCFullYear();
+  const yearStart = new Date(Date.UTC(isoYear, 0, 1));
+  const weekNumber = Math.ceil(
+    ((isoDate.getTime() - yearStart.getTime()) / 86400000 + 1) / 7
+  );
+  return `${isoYear}-W${String(weekNumber).padStart(2, "0")}`;
+};
+
+export const calculateAccountLevelProgress = (totalXp = 0) => {
+  let remainingXp = Math.max(0, Number(totalXp) || 0);
+  let accountLevel = 1;
+  let xpForNextLevel = 100;
+
+  while (remainingXp >= xpForNextLevel) {
+    remainingXp -= xpForNextLevel;
+    accountLevel += 1;
+    xpForNextLevel = 100 + (accountLevel - 1) * 50;
+  }
+
+  return { accountLevel, levelXp: remainingXp, xpForNextLevel };
+};
+
+const cefrMultiplier = (level) => CEFR_XP_MULTIPLIERS[level] || 1;
+
+export const calculateQuizXp = (correctCount, cefrLevel) =>
+  Math.round(Math.max(0, Number(correctCount) || 0) * 10 * cefrMultiplier(cefrLevel));
+
+export const calculateTutorXp = (sessionScore, cefrLevel) =>
+  Math.round(
+    Math.max(0, Math.min(10, Number(sessionScore) || 0)) *
+      3 *
+      cefrMultiplier(cefrLevel)
+  );
 
 /**
  * Tính toán chuỗi ngày học liên tiếp (streakDays) dựa trên lastActive
@@ -51,35 +99,99 @@ export const calculateStreak = (lastActive, currentStreak = 0) => {
 };
 
 /**
- * 1. Cập nhật tiến độ người dùng an toàn bằng runTransaction
- * Nhánh lưu trữ: userProgress/${uid}
- * 
- * @param {string} uid - ID người dùng
- * @param {number} addedScore - Điểm số cộng dồn thêm (+10 điểm / câu trắc nghiệm đúng, +5 điểm / lượt chat)
- * @returns {Promise<object>} Dữ liệu tiến độ sau khi cập nhật
+ * Cộng XP trọn đời/tuần, duy trì cấp độ tài khoản và đồng bộ leaderboard.
  */
-export const updateUserProgress = async (uid, addedScore = 0) => {
+export const updateUserProgress = async (uid, earnedXp = 0, options = {}) => {
   try {
     if (!uid || uid === "guest_user") return null;
 
     const progressRef = ref(database, `userProgress/${uid}`);
+    const currentWeekKey = getCurrentISOWeekKey();
+    const sourceId = String(options.sourceId || "")
+      .replace(/[.#$/\[\]]/g, "_")
+      .slice(0, 100);
 
     const result = await runTransaction(progressRef, (currentData) => {
       const data = currentData || {};
       const newStreak = calculateStreak(data.lastActive, data.streakDays || 0);
-      const newScore = (data.totalScore || 0) + (Number(addedScore) || 0);
+      const currentXpSources =
+        data.xpSources && typeof data.xpSources === "object"
+          ? data.xpSources
+          : {};
+      const alreadyAwarded = sourceId
+        ? currentXpSources[sourceId] === true
+        : false;
+      const xpToAdd = alreadyAwarded
+        ? 0
+        : Math.max(0, Math.round(Number(earnedXp) || 0));
+      const totalXp = Math.max(
+        0,
+        Number(data.totalXp ?? data.totalScore) || 0
+      ) + xpToAdd;
+      const weeklyXpBase =
+        data.weeklyXpWeekKey === currentWeekKey
+          ? Math.max(0, Number(data.weeklyXp) || 0)
+          : 0;
+      const levelProgress = calculateAccountLevelProgress(totalXp);
 
       return {
         ...data,
-        totalScore: Math.max(0, newScore),
+        totalXp,
+        totalScore: totalXp,
+        accountLevel: levelProgress.accountLevel,
+        weeklyXp: weeklyXpBase + xpToAdd,
+        weeklyXpWeekKey: currentWeekKey,
+        cefrLevel: options.cefrLevel || data.cefrLevel || "A1",
         streakDays: newStreak,
         lastActive: Date.now(),
+        ...(sourceId
+          ? {
+              xpSources: alreadyAwarded
+                ? currentXpSources
+                : { ...currentXpSources, [sourceId]: true },
+            }
+          : {}),
       };
     });
 
-    return result.snapshot.val();
+    if (!result.committed) {
+      throw new Error("Firebase chưa xác nhận cập nhật XP.");
+    }
+
+    const progress = result.snapshot.val() || {};
+    const userSnapshot = await get(ref(database, `users/${uid}`));
+    const userProfile = userSnapshot.val() || {};
+    const displayName =
+      userProfile.displayName ||
+      options.displayName ||
+      auth.currentUser?.displayName ||
+      "Học viên LinguLearn";
+    const leaderboardCefr =
+      options.cefrLevel ||
+      progress.cefrLevel ||
+      userProfile.currentLevel ||
+      "A1";
+    const leaderboardEntry = {
+      displayName,
+      weeklyXp: Number(progress.weeklyXp) || 0,
+      accountLevel: Number(progress.accountLevel) || 1,
+      cefrLevel: leaderboardCefr,
+      updatedAt: Date.now(),
+    };
+
+    try {
+      await update(ref(database), {
+        [`weeklyLeaderboard/${currentWeekKey}/${uid}`]: leaderboardEntry,
+      });
+    } catch (error) {
+      throw new Error(
+        `Đã lưu XP nhưng chưa đồng bộ được bảng xếp hạng. Kiểm tra Firebase Rules cho weeklyLeaderboard. ${error.message || ""}`.trim()
+      );
+    }
+
+    return progress;
   } catch (error) {
-    console.error("Lỗi khi cập nhật userProgress (runTransaction):", error);
+    console.error("Lỗi khi cập nhật XP người dùng:", error);
     throw error;
   }
 };
@@ -93,7 +205,14 @@ export const updateUserProgress = async (uid, addedScore = 0) => {
  */
 export const subscribeToUserProgress = (uid, callback) => {
   if (!uid || uid === "guest_user") {
-    callback({ totalScore: 0, streakDays: 0, lastActive: null });
+    callback({
+      totalXp: 0,
+      totalScore: 0,
+      weeklyXp: 0,
+      accountLevel: 1,
+      streakDays: 0,
+      lastActive: null,
+    });
     return () => {};
   }
 
@@ -103,17 +222,52 @@ export const subscribeToUserProgress = (uid, callback) => {
     progressRef,
     (snapshot) => {
       if (!snapshot.exists()) {
-        callback({ totalScore: 0, streakDays: 0, lastActive: null });
+        callback({
+          totalXp: 0,
+          totalScore: 0,
+          weeklyXp: 0,
+          accountLevel: 1,
+          levelXp: 0,
+          xpForNextLevel: 100,
+          streakDays: 0,
+          lastActive: null,
+        });
         return;
       }
 
       const val = snapshot.val() || {};
+      const currentWeekKey = getCurrentISOWeekKey();
+      const totalXp = Math.max(0, Number(val.totalXp ?? val.totalScore) || 0);
+      const levelProgress = calculateAccountLevelProgress(totalXp);
+      const weeklyProgressIsStale =
+        val.weeklyXpWeekKey !== currentWeekKey;
       callback({
-        totalScore: val.totalScore || 0,
-        streakDays: val.streakDays || 0,
+        ...val,
+        totalXp,
+        totalScore: totalXp,
+        accountLevel: levelProgress.accountLevel,
+        levelXp: levelProgress.levelXp,
+        xpForNextLevel: levelProgress.xpForNextLevel,
+        weeklyXp: weeklyProgressIsStale ? 0 : Number(val.weeklyXp) || 0,
+        weeklyXpWeekKey: currentWeekKey,
+        streakDays: Number(val.streakDays) || 0,
         lastActive: val.lastActive || null,
         quizzesCompleted: val.quizzesCompleted || 0,
       });
+      if (weeklyProgressIsStale) {
+        runTransaction(progressRef, (currentData) => {
+          if (!currentData || currentData.weeklyXpWeekKey === currentWeekKey) {
+            return;
+          }
+          return {
+            ...currentData,
+            weeklyXp: 0,
+            weeklyXpWeekKey: currentWeekKey,
+          };
+        }, { applyLocally: false }).catch((error) => {
+          console.error("Không thể reset XP tuần:", error);
+        });
+      }
     },
     (error) => {
       console.error("Lỗi khi lắng nghe userProgress:", error);
@@ -129,6 +283,157 @@ export const subscribeToUserProgress = (uid, callback) => {
   };
 };
 
+export const subscribeToLearningStats = (uid, callback, onError) => {
+  const emptyStats = {
+    totalXp: 0,
+    accountLevel: 1,
+    levelXp: 0,
+    xpForNextLevel: 100,
+    streakDays: 0,
+    completedCount: 0,
+  };
+
+  if (!uid) {
+    callback(emptyStats);
+    return () => {};
+  }
+
+  if (uid === "guest_user") {
+    let active = true;
+    AsyncStorage.getItem(`lingulearn:quiz-history:${uid}`)
+      .then((rawHistory) => {
+        if (!active) return;
+        const history = rawHistory ? JSON.parse(rawHistory) : [];
+        callback({
+          ...emptyStats,
+          completedCount: Array.isArray(history) ? history.length : 0,
+        });
+      })
+      .catch((error) => {
+        if (active && typeof onError === "function") onError(error);
+      });
+    return () => {
+      active = false;
+    };
+  }
+
+  const progressRef = ref(database, `userProgress/${uid}`);
+  const exercisesRef = ref(database, `exercises/${uid}`);
+  const tutorSessionsRef = ref(database, `tutorSessions/${uid}`);
+  const readySources = new Set();
+  let progress = emptyStats;
+  let completedQuizCount = 0;
+  let completedTutorCount = 0;
+
+  const emitStats = (source) => {
+    readySources.add(source);
+    if (readySources.size < 3) return;
+    const levelProgress = calculateAccountLevelProgress(progress.totalXp);
+    callback({
+      totalXp: progress.totalXp,
+      accountLevel: levelProgress.accountLevel,
+      levelXp: levelProgress.levelXp,
+      xpForNextLevel: levelProgress.xpForNextLevel,
+      streakDays: progress.streakDays,
+      completedCount: completedQuizCount + completedTutorCount,
+    });
+  };
+
+  const unsubscribeProgress = onValue(
+    progressRef,
+    (snapshot) => {
+      const value = snapshot.val() || {};
+      const currentWeekKey = getCurrentISOWeekKey();
+      progress = {
+        totalXp: Math.max(0, Number(value.totalXp ?? value.totalScore) || 0),
+        streakDays: Number(value.streakDays) || 0,
+      };
+      emitStats("progress");
+      if (value.weeklyXpWeekKey !== currentWeekKey) {
+        runTransaction(
+          progressRef,
+          (currentData) => {
+            if (
+              !currentData ||
+              currentData.weeklyXpWeekKey === currentWeekKey
+            ) {
+              return;
+            }
+            return {
+              ...currentData,
+              weeklyXp: 0,
+              weeklyXpWeekKey: currentWeekKey,
+            };
+          },
+          { applyLocally: false }
+        ).catch((error) => {
+          if (typeof onError === "function") onError(error);
+          else console.error("Không thể reset XP tuần:", error);
+        });
+      }
+    },
+    onError
+  );
+  const unsubscribeExercises = onValue(
+    exercisesRef,
+    (snapshot) => {
+      const exercises = snapshot.val() || {};
+      completedQuizCount = Object.keys(exercises).length;
+      emitStats("exercises");
+    },
+    onError
+  );
+  const unsubscribeTutorSessions = onValue(
+    tutorSessionsRef,
+    (snapshot) => {
+      const sessions = snapshot.val() || {};
+      completedTutorCount = Object.values(sessions).filter(
+        (session) => session?.status === "completed"
+      ).length;
+      emitStats("tutorSessions");
+    },
+    onError
+  );
+
+  return () => {
+    unsubscribeProgress();
+    unsubscribeExercises();
+    unsubscribeTutorSessions();
+  };
+};
+
+export const subscribeToWeeklyLeaderboard = (weekKey, callback, onError) => {
+  if (!weekKey) {
+    callback([]);
+    return () => {};
+  }
+
+  const leaderboardRef = ref(database, `weeklyLeaderboard/${weekKey}`);
+  return onValue(
+    leaderboardRef,
+    (snapshot) => {
+      const entries = snapshot.val() || {};
+      const topEntries = Object.entries(entries)
+        .map(([uid, entry]) => ({
+          uid,
+          displayName: entry?.displayName || "Học viên LinguLearn",
+          weeklyXp: Math.max(0, Number(entry?.weeklyXp) || 0),
+          accountLevel: Math.max(1, Number(entry?.accountLevel) || 1),
+          cefrLevel: entry?.cefrLevel || "A1",
+          updatedAt: Number(entry?.updatedAt) || 0,
+        }))
+        .sort(
+          (first, second) =>
+            second.weeklyXp - first.weeklyXp ||
+            first.displayName.localeCompare(second.displayName)
+        )
+        .slice(0, 3);
+      callback(topEntries);
+    },
+    onError
+  );
+};
+
 /**
  * 3. Lắng nghe danh sách tối đa 5 bài trắc nghiệm gần nhất
  * 
@@ -136,40 +441,67 @@ export const subscribeToUserProgress = (uid, callback) => {
  * @param {function(Array): void} callback - Nhận mảng 5 bài tập gần nhất được sắp xếp mới ➔ cũ
  * @returns {function(): void} Hàm hủy lắng nghe (unsubscribe)
  */
-export const subscribeToRecentExercises = (uid, callback) => {
-  if (!uid || uid === "guest_user") {
+export const subscribeToRecentExercises = (uid, callback, onError) => {
+  if (!uid) {
     callback([]);
     return () => {};
   }
 
   const exercisesRef = ref(database, `exercises/${uid}`);
+  const localKey = `lingulearn:quiz-history:${uid}`;
 
-  const unsubscribe = onValue(
-    exercisesRef,
-    (snapshot) => {
-      if (!snapshot.exists()) {
-        callback([]);
-        return;
+  let firebaseList = [];
+  let localList = [];
+
+  const emitRecentExercises = () => {
+    const merged = new Map();
+    [...localList, ...firebaseList].forEach((exercise) => {
+      if (exercise?.id) {
+        merged.set(exercise.id, exercise);
       }
+    });
 
-      const rawData = snapshot.val() || {};
-      const list = Object.keys(rawData).map((key) => ({
-        id: key,
-        ...rawData[key],
-      }));
+    const list = Array.from(merged.values()).sort(
+      (a, b) => (b.timestamp || 0) - (a.timestamp || 0)
+    );
+    callback(list.slice(0, 5));
+  };
 
-      // Sắp xếp giảm dần theo timestamp (bài mới nhất đứng đầu)
-      list.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-
-      // Lấy tối đa 5 bài làm gần nhất
-      const top5Recent = list.slice(0, 5);
-
-      callback(top5Recent);
-    },
-    (error) => {
-      console.error("Lỗi khi lắng nghe exercises gần nhất:", error);
+  const loadLocalHistory = async () => {
+    try {
+      const rawHistory = await AsyncStorage.getItem(localKey);
+      localList = rawHistory ? JSON.parse(rawHistory) : [];
+    } catch (error) {
+      console.warn("Không thể đọc lịch sử bài tập cục bộ:", error);
+      localList = [];
     }
-  );
+    emitRecentExercises();
+  };
+
+  loadLocalHistory();
+
+  let unsubscribe;
+  if (uid !== "guest_user") {
+    unsubscribe = onValue(
+      exercisesRef,
+      (snapshot) => {
+        if (!snapshot.exists()) {
+          firebaseList = [];
+        } else {
+          const rawData = snapshot.val() || {};
+          firebaseList = Object.keys(rawData).map((key) => ({
+            id: key,
+            ...rawData[key],
+          }));
+        }
+        emitRecentExercises();
+      },
+      (error) => {
+        console.error("Lỗi khi lắng nghe exercises gần nhất:", error);
+        if (typeof onError === "function") onError(error);
+      }
+    );
+  }
 
   return () => {
     if (typeof unsubscribe === "function") {

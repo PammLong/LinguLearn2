@@ -1,6 +1,7 @@
 {
   "expo": {
     "name": "LinguLearn",
+    "newArchEnabled": true,
     "slug": "lingulearn",
     "version": "1.0.0",
     "orientation": "portrait",

@@ -1,199 +1,200 @@
 import { database } from "./firebaseConfig";
 import { ref, push, set } from "firebase/database";
-import { updateUserProgress } from "./progressService";
+import { calculateQuizXp, updateUserProgress } from "./progressService";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import {
+  generateExercises,
+  gradeQuizTranslations,
+} from "./llmService";
+import { recordLearnerMistakes } from "./learnerProfileService";
 
-const GEMINI_API_BASE_URL =
-  "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
+const normalizeText = (value) =>
+  String(value || "")
+    .toLowerCase()
+    .replace(/[’‘`]/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
 
-/**
- * 1. Sinh bài tập trắc nghiệm thích ứng theo năng lực học viên bằng Gemini 2.5 Flash
- * 
- * @param {string} targetLanguage - Ngôn ngữ học (mặc định: 'English')
- * @param {string} level - Cấp độ CEFR hiện tại ('A1', 'A2', 'B1', 'B2', 'C1')
- * @param {string} topic - Chủ đề bài kiểm tra ('Grammar & Vocabulary', 'Travel', 'Work'...)
- * @param {Array} mistakesContext - Danh sách lỗi học viên từng mắc phải trong lúc chat
- * @param {number} numQuestions - Số lượng câu hỏi cần sinh (mặc định: 5)
- * @returns {Promise<Array<{ id: string, question: string, options: string[], correctIndex: number, explanation: string }>>}
- */
+const hideFillInBlankAnswer = (prompt, answers) => {
+  for (const answer of answers) {
+    const normalizedAnswer = String(answer || "").trim();
+    if (!normalizedAnswer) continue;
+
+    const escapedAnswer = normalizedAnswer.replace(
+      /[.*+?^${}()|[\]\\]/g,
+      "\\$&"
+    );
+    const answerPattern = new RegExp(
+      `(^|[^A-Za-z0-9])${escapedAnswer}(?=$|[^A-Za-z0-9])`,
+      "i"
+    );
+    if (answerPattern.test(prompt)) {
+      return prompt.replace(answerPattern, "$1___");
+    }
+  }
+  return prompt;
+};
+
+const normalizeQuestion = (question, index) => {
+  if (!question || typeof question !== "object" || Array.isArray(question)) {
+    throw new Error(`Câu hỏi ${index + 1} không đúng định dạng.`);
+  }
+  const type = question.type || "multiple_choice";
+  if (
+    !["multiple_choice", "fill_in_blank", "translation_en_vi"].includes(type)
+  ) {
+    throw new Error(`Câu ${index + 1} có dạng không được hỗ trợ.`);
+  }
+
+  let prompt = String(question.prompt || question.question || "").trim();
+  const options = Array.isArray(question.options)
+    ? question.options.filter((option) => typeof option === "string")
+    : [];
+  const oldCorrectIndex =
+    Number.isInteger(question.correctIndex) && question.correctIndex >= 0
+      ? question.correctIndex
+      : question.correctAnswerIndex;
+  const correctAnswer = String(
+    question.correctAnswer ||
+      (Number.isInteger(oldCorrectIndex) ? options[oldCorrectIndex] : "") ||
+      ""
+  ).trim();
+  const acceptedAnswers = Array.isArray(question.acceptedAnswers)
+    ? question.acceptedAnswers.filter(
+        (answer) => typeof answer === "string" && answer.trim()
+      )
+    : [];
+  const mistakeType = [
+    "subject_verb_agreement",
+    "verb_tense",
+    "article_preposition",
+    "word_form_order",
+    "vocabulary",
+    "other",
+  ].includes(question.mistakeType)
+    ? question.mistakeType
+    : "other";
+
+  if (!prompt) {
+    throw new Error(`Câu ${index + 1} không có nội dung.`);
+  }
+  if (!correctAnswer) {
+    throw new Error(`Câu ${index + 1} không có đáp án chuẩn.`);
+  }
+  if (type === "multiple_choice") {
+    if (options.length !== 4) {
+      throw new Error(`Câu trắc nghiệm ${index + 1} phải có đúng 4 lựa chọn.`);
+    }
+    const correctOption = options.find(
+      (option) => normalizeText(option) === normalizeText(correctAnswer)
+    );
+    if (!correctOption) {
+      throw new Error(`Đáp án chuẩn câu ${index + 1} không nằm trong lựa chọn.`);
+    }
+  }
+  if (type === "fill_in_blank") {
+    if (!/_{3,}/.test(prompt)) {
+      prompt = hideFillInBlankAnswer(prompt, [correctAnswer, ...acceptedAnswers]);
+    }
+    if (!/_{3,}/.test(prompt)) {
+      const error = new Error(
+        `Câu điền từ ${index + 1} cần có chỗ trống dạng ___.`
+      );
+      error.code = "MISSING_FILL_IN_BLANK_MARKER";
+      throw error;
+    }
+    prompt = prompt.replace(/_{3,}/g, "___");
+  }
+
+  return {
+    id: String(question.id || `question-${index + 1}`),
+    type,
+    prompt,
+    hint: typeof question.hint === "string" ? question.hint.trim() : "",
+    options: type === "multiple_choice" ? options : [],
+    correctAnswer,
+    acceptedAnswers,
+    mistakeType,
+    explanation:
+      typeof question.explanation === "string" ? question.explanation.trim() : "",
+  };
+};
+
 export const generateAdaptiveQuiz = async (
   targetLanguage = "English",
   level = "B1",
   topic = "Grammar & Vocabulary",
   mistakesContext = [],
-  numQuestions = 5
+  numQuestions = 5,
+  questionMode = "mixed"
 ) => {
-  const apiKey = process.env.EXPO_PUBLIC_GEMINI_API_KEY;
-
-  // Dữ liệu dự phòng nếu chưa cấu hình API Key
-  if (!apiKey) {
-    console.warn("Chưa cấu hình EXPO_PUBLIC_GEMINI_API_KEY trong .env! Trả về bộ câu hỏi demo.");
-    const mockQuestions = [
-      {
-        id: "q1",
-        question: "She _____ to the gym three times a week.",
-        options: ["goes", "go", "going", "gone"],
-        correctIndex: 0,
-        explanation: "Chủ ngữ ngôi thứ ba số ít 'She' ở thì hiện tại đơn đi kèm động từ thêm -es (goes).",
-      },
-      {
-        id: "q2",
-        question: "If I _____ you, I would take that opportunity immediately.",
-        options: ["was", "were", "am", "have been"],
-        correctIndex: 1,
-        explanation: "Câu điều kiện loại 2 diễn tả giả định không có thật ở hiện tại, dùng 'were' cho tất cả các ngôi.",
-      },
-      {
-        id: "q3",
-        question: "They have been living in this city _____ 2018.",
-        options: ["for", "since", "during", "in"],
-        correctIndex: 1,
-        explanation: "'Since' đi kèm với một mốc thời gian cụ thể (2018) trong thì hiện tại hoàn thành tiếp diễn.",
-      },
-      {
-        id: "q4",
-        question: "I look forward to _____ from you soon.",
-        options: ["hear", "hearing", "heard", "be heard"],
-        correctIndex: 1,
-        explanation: "Cụm 'look forward to' đi kèm danh động từ (V-ing): hearing.",
-      },
-      {
-        id: "q5",
-        question: "Could you please tell me where _____?",
-        options: ["the station is", "is the station", "station is", "is station"],
-        correctIndex: 0,
-        explanation: "Trong câu hỏi gián tiếp (embedded question), mệnh đề sau từ để hỏi giữ trật tự S + V (the station is).",
-      },
-    ];
-
-    mockQuestions.questions = mockQuestions;
-    mockQuestions.topic = topic;
-    mockQuestions.level = level;
-    return mockQuestions;
-  }
-
-  // Xử lý ngữ cảnh các lỗi người dùng từng mắc phải để AI cá nhân hóa câu hỏi
-  let mistakesPrompt = "";
-  if (Array.isArray(mistakesContext) && mistakesContext.length > 0) {
-    const formattedMistakes = mistakesContext
-      .map((item, index) => {
-        if (typeof item === "string") return `${index + 1}. ${item}`;
-        const orig = item.original || item.text || "";
-        const corr = item.corrected || item.correctedGrammar || "";
-        const exp = item.explanation || "";
-        return `${index + 1}. Câu học viên sai: "${orig}" ➔ Nên dùng: "${corr}" (${exp})`;
-      })
-      .join("\n");
-
-    mistakesPrompt = `
-LƯU Ý ĐẶC BIỆT VỀ CÁC LỖI HỌC VIÊN TỪNG MẮC PHẢI:
-${formattedMistakes}
-Hãy tạo các câu hỏi trắc nghiệm tập trung trực tiếp vào việc củng cố và kiểm tra lại những điểm yếu ngữ pháp/từ vựng trên của học viên.
-`;
-  }
-
-  const systemInstructionText = `
-Bạn là chuyên gia khảo thí ngôn ngữ và sư phạm trong ứng dụng học ngoại ngữ LinguLearn.
-Nhiệm vụ: Tạo ${numQuestions} câu hỏi trắc nghiệm tiếng ${targetLanguage} thích ứng phù hợp năng lực học viên:
-- Trình độ chuẩn CEFR: ${level}
-- Chủ đề: ${topic}
-${mistakesPrompt}
-
-YÊU CẦU ĐỊNH DẠNG BẮT BUỘC:
-Trả về DUY NHẤT một chuỗi JSON hợp lệ với cấu trúc đối tượng chứa mảng "questions", không kèm bất kỳ ký tự nào khác bên ngoài:
-{
-  "questions": [
-    {
-      "id": "q1",
-      "question": "Nội dung câu hỏi (bằng ${targetLanguage}, điền vào chỗ trống hoặc chọn câu diễn đạt đúng nhất)",
-      "options": ["Đáp án A", "Đáp án B", "Đáp án C", "Đáp án D"],
-      "correctIndex": 0,
-      "explanation": "Giải thích ngắn gọn bằng tiếng Việt lý do chọn đáp án này và quy tắc ngữ pháp liên quan"
-    }
-  ]
-}
-`.trim();
-
-  const requestBody = {
-    systemInstruction: {
-      parts: [{ text: systemInstructionText }],
-    },
-    contents: [
-      {
-        role: "user",
-        parts: [
-          {
-            text: `Hãy tạo đề trắc nghiệm ${numQuestions} câu tiếng ${targetLanguage} cấp độ ${level} cho chủ đề "${topic}".`,
-          },
-        ],
-      },
-    ],
-    generationConfig: {
-      responseMimeType: "application/json",
-      temperature: 0.4,
-    },
-  };
-
   try {
-    const response = await fetch(`${GEMINI_API_BASE_URL}?key=${apiKey}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(requestBody),
-    });
+    const generationOptions = {
+      targetLanguage,
+      cefrLevel: level,
+      topic,
+      mistakesContext,
+      numQuestions,
+      questionMode,
+    };
+    let questionsArray = await generateExercises(generationOptions);
+    let normalizedQuestions;
+    try {
+      normalizedQuestions = questionsArray.map(normalizeQuestion);
+    } catch (error) {
+      if (error.code !== "MISSING_FILL_IN_BLANK_MARKER") throw error;
 
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
+      questionsArray = await generateExercises({
+        ...generationOptions,
+        validationFeedback:
+          "Ở lần trước, ít nhất một câu fill_in_blank bị thiếu chuỗi ___ trong prompt. Hãy đảm bảo mọi câu dạng này có đúng chuỗi ___ hiển thị trực tiếp trong prompt, không viết đáp án vào chỗ trống.",
+      });
+      try {
+        normalizedQuestions = questionsArray.map(normalizeQuestion);
+      } catch (retryError) {
+        if (retryError.code !== "MISSING_FILL_IN_BLANK_MARKER") {
+          throw retryError;
+        }
+        throw new Error(
+          "AI chưa tạo được câu điền từ đúng định dạng sau khi thử lại. Vui lòng tạo đề mới."
+        );
+      }
+    }
+    if (
+      !["mixed", "weakness_review"].includes(questionMode) &&
+      normalizedQuestions.some((question) => question.type !== questionMode)
+    ) {
+      throw new Error("Đề AI trả về không đúng dạng đã chọn. Vui lòng tạo lại.");
+    }
+    if (
+      ["mixed", "weakness_review"].includes(questionMode) &&
+      numQuestions >= 3 &&
+      !["multiple_choice", "fill_in_blank", "translation_en_vi"].every(
+        (type) => normalizedQuestions.some((question) => question.type === type)
+      )
+    ) {
       throw new Error(
-        errorData?.error?.message ||
-          `Lỗi từ Gemini API khi sinh câu hỏi (Mã HTTP: ${response.status})`
+        "Đề hỗn hợp cần có đủ trắc nghiệm, điền từ và dịch nghĩa. Vui lòng tạo lại."
       );
     }
 
-    const data = await response.json();
-    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
-
-    if (!rawText) {
-      throw new Error("Không nhận được dữ liệu câu hỏi từ Gemini.");
-    }
-
-    const cleanJson = rawText
-      .replace(/```json/gi, "")
-      .replace(/```/g, "")
-      .trim();
-
-    const parsed = JSON.parse(cleanJson);
-    const questionsArray = Array.isArray(parsed)
-      ? parsed
-      : parsed.questions || [];
-
-    // Gán thêm thuộc tính linh hoạt để tương thích với cả dạng Array hoặc object.questions
-    questionsArray.questions = questionsArray;
-    questionsArray.topic = topic;
-    questionsArray.level = level;
-
-    return questionsArray;
+    return normalizedQuestions.map((question, index) => ({
+      ...question,
+      id: `${question.id}-${index + 1}`,
+      topic,
+      level,
+    }));
   } catch (error) {
     console.error("Lỗi trong generateAdaptiveQuiz:", error);
     throw error;
   }
 };
 
+export { gradeQuizTranslations };
+
 /**
- * 2. Lưu kết quả bài tập trắc nghiệm vào Firebase Realtime Database
- * Nhánh lưu trữ: exercises/${uid}
- * Tự động tích hợp updateUserProgress để cộng dồn điểm (score * 10) và cập nhật streak
- * 
- * @param {string} uid - ID người dùng (Firebase Auth UID)
- * @param {object} resultData - Dữ liệu kết quả làm bài
- * @param {string} [resultData.type='adaptive_quiz'] - Loại bài tập
- * @param {string} [resultData.targetLanguage='English'] - Ngôn ngữ làm bài
- * @param {string} [resultData.level='B1'] - Cấp độ CEFR
- * @param {string} [resultData.topic='Grammar & Vocabulary'] - Chủ đề
- * @param {number} resultData.score - Số câu trả lời đúng
- * @param {number} resultData.totalQuestions - Tổng số câu hỏi
- * @param {object} [resultData.answers] - Chi tiết câu trả lời của học viên
- * @returns {Promise<object>} Dữ liệu kết quả đã lưu kèm ID tự sinh từ Firebase
+ * Lưu kết quả bài làm vào Firebase Realtime Database.
+ * Nhánh lưu trữ: exercises/${uid}; tiến độ được cộng vào userProgress/${uid}.
  */
 export const saveQuizResult = async (uid, resultData) => {
   try {
@@ -215,16 +216,69 @@ export const saveQuizResult = async (uid, resultData) => {
           ? resultData.totalQuestions
           : 5,
       timestamp: Date.now(),
+      ...(typeof resultData.durationMs === "number"
+        ? { durationMs: resultData.durationMs }
+        : {}),
+      ...(Array.isArray(resultData.questions)
+        ? { questions: resultData.questions }
+        : {}),
       ...(resultData.answers ? { answers: resultData.answers } : {}),
+      ...(Array.isArray(resultData.evaluations)
+        ? { evaluations: resultData.evaluations }
+        : {}),
     };
 
-    await set(newExerciseRef, payload);
-
-    // Tự động gọi updateUserProgress để cộng dồn điểm (mỗi câu đúng +10 điểm) và tính streak
-    if (uid && uid !== "guest_user") {
-      updateUserProgress(uid, (payload.score || 0) * 10).catch((err) =>
-        console.warn("Không thể cập nhật userProgress trong saveQuizResult:", err)
+    const localKey = `lingulearn:quiz-history:${uid}`;
+    try {
+      const rawHistory = await AsyncStorage.getItem(localKey);
+      const history = rawHistory ? JSON.parse(rawHistory) : [];
+      const localPayload = { id: newExerciseRef.key, ...payload };
+      await AsyncStorage.setItem(
+        localKey,
+        JSON.stringify([localPayload, ...history].slice(0, 20))
       );
+    } catch (storageError) {
+      console.warn("Không thể lưu lịch sử bài tập cục bộ:", storageError);
+    }
+
+    await set(newExerciseRef, payload);
+    const incorrectAnswers = Object.values(resultData.answers || {})
+      .filter((answer) => answer && answer.isCorrect === false)
+      .map((answer) => ({
+        type: answer.mistakeType || "other",
+        original: answer.userAnswer,
+        correction: answer.referenceAnswer || answer.correctAnswer,
+        explanation: answer.feedback,
+      }));
+    const evaluations = Array.isArray(resultData.evaluations)
+      ? resultData.evaluations
+      : Object.values(resultData.answers || {});
+    const correctCount = evaluations.filter(
+      (answer) => answer?.isCorrect === true
+    ).length;
+    const earnedXp = calculateQuizXp(
+      correctCount,
+      resultData.cefrLevel || payload.level
+    );
+
+    if (uid && uid !== "guest_user") {
+      const progressTasks = [
+        recordLearnerMistakes(
+          uid,
+          incorrectAnswers,
+          `quiz-${newExerciseRef.key}`
+        ),
+        updateUserProgress(uid, earnedXp, {
+          sourceId: `quiz-${newExerciseRef.key}`,
+          cefrLevel: resultData.cefrLevel || payload.level,
+          displayName: resultData.displayName,
+        }),
+      ];
+      const progressResults = await Promise.allSettled(progressTasks);
+      const failedTask = progressResults.find(
+        (task) => task.status === "rejected"
+      );
+      if (failedTask) throw failedTask.reason;
     }
 
     return {

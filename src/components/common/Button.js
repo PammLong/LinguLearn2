@@ -1,5 +1,6 @@
 import React from "react";
 import { TouchableOpacity, Text, ActivityIndicator, View } from "react-native";
+import { colors } from "../../theme/tokens";
 
 /**
  * Button component đa năng sử dụng NativeWind (Tailwind CSS)
@@ -69,7 +70,7 @@ export const Button = ({
       {loading ? (
         <ActivityIndicator
           size="small"
-          color={variant === "outline" ? "#2563eb" : "#ffffff"}
+          color={variant === "outline" ? colors.primary : "#ffffff"}
         />
       ) : (
         <View className="flex-row items-center justify-center">

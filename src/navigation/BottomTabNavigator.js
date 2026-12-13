@@ -1,31 +1,39 @@
 import React from "react";
-import { Text } from "react-native";
+import { StyleSheet } from "react-native";
 import { createBottomTabNavigator } from "@react-navigation/bottom-tabs";
-import { HomeScreen } from "../screens/home/HomeScreen";
-import { TutorScreen } from "../screens/tutor/TutorScreen";
-import { QuizScreen } from "../screens/quiz/QuizScreen";
-import { ProfileScreen } from "../screens/profile/ProfileScreen";
+import { Ionicons } from "@expo/vector-icons";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { colors, typography } from "../theme/tokens";
+import { HomeScreen } from "../screens/HomeScreen";
+import { ChatScreen } from "../screens/ChatScreen";
+import { TutorScreen } from "../screens/TutorScreen";
+import { QuizScreen } from "../screens/QuizScreen";
+import { ProfileScreen } from "../screens/ProfileScreen";
 
 const Tab = createBottomTabNavigator();
 
 export const BottomTabNavigator = () => {
+  const insets = useSafeAreaInsets();
   return (
     <Tab.Navigator
       screenOptions={{
         headerShown: false,
         tabBarStyle: {
-          backgroundColor: "#ffffff",
-          borderTopColor: "#f1f5f9",
-          height: 65,
-          paddingBottom: 8,
-          paddingTop: 8,
+          backgroundColor: colors.surface,
+          borderTopColor: colors.border,
+          borderTopWidth: StyleSheet.hairlineWidth,
+          height: 58 + Math.max(insets.bottom, 8),
+          paddingBottom: Math.max(insets.bottom, 8),
+          paddingTop: 7,
         },
-        tabBarActiveTintColor: "#2563eb",
-        tabBarInactiveTintColor: "#94a3b8",
+        tabBarActiveTintColor: colors.primary,
+        tabBarInactiveTintColor: colors.textMuted,
         tabBarLabelStyle: {
-          fontSize: 11,
+          fontSize: typography.size.xs,
           fontWeight: "600",
+          marginTop: 2,
         },
+        tabBarIconStyle: { marginTop: 1 },
       }}
     >
       <Tab.Screen
@@ -33,7 +41,23 @@ export const BottomTabNavigator = () => {
         component={HomeScreen}
         options={{
           tabBarLabel: "Trang chủ",
-          tabBarIcon: ({ color }) => <Text style={{ fontSize: 18, color }}>🏠</Text>,
+          tabBarIcon: ({ color, focused }) => (
+            <Ionicons name={focused ? "home" : "home-outline"} size={21} color={color} />
+          ),
+        }}
+      />
+      <Tab.Screen
+        name="Chat"
+        component={ChatScreen}
+        options={{
+          tabBarLabel: "Chat AI",
+          tabBarIcon: ({ color, focused }) => (
+            <Ionicons
+              name={focused ? "chatbubble-ellipses" : "chatbubble-ellipses-outline"}
+              size={21}
+              color={color}
+            />
+          ),
         }}
       />
       <Tab.Screen
@@ -41,7 +65,9 @@ export const BottomTabNavigator = () => {
         component={TutorScreen}
         options={{
           tabBarLabel: "Gia sư AI",
-          tabBarIcon: ({ color }) => <Text style={{ fontSize: 18, color }}>🤖</Text>,
+          tabBarIcon: ({ color, focused }) => (
+            <Ionicons name={focused ? "chatbubbles" : "chatbubbles-outline"} size={21} color={color} />
+          ),
         }}
       />
       <Tab.Screen
@@ -49,7 +75,9 @@ export const BottomTabNavigator = () => {
         component={QuizScreen}
         options={{
           tabBarLabel: "Trắc nghiệm",
-          tabBarIcon: ({ color }) => <Text style={{ fontSize: 18, color }}>📝</Text>,
+          tabBarIcon: ({ color, focused }) => (
+            <Ionicons name={focused ? "reader" : "reader-outline"} size={21} color={color} />
+          ),
         }}
       />
       <Tab.Screen
@@ -57,7 +85,9 @@ export const BottomTabNavigator = () => {
         component={ProfileScreen}
         options={{
           tabBarLabel: "Cá nhân",
-          tabBarIcon: ({ color }) => <Text style={{ fontSize: 18, color }}>👤</Text>,
+          tabBarIcon: ({ color, focused }) => (
+            <Ionicons name={focused ? "person-circle" : "person-circle-outline"} size={21} color={color} />
+          ),
         }}
       />
     </Tab.Navigator>

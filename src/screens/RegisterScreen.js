@@ -4,9 +4,7 @@ import {
   Text,
   TextInput,
   TouchableOpacity,
-  ActivityIndicator,
   Alert,
-  SafeAreaView,
   KeyboardAvoidingView,
   Platform,
   ScrollView,
@@ -14,6 +12,8 @@ import {
 import { useNavigation } from "@react-navigation/native";
 import { registerUser } from "../services/authService";
 import { useAuthStore } from "../store/useAuthStore";
+import { AppButton, AppCard, IconBadge, ScreenContainer } from "../components/ui";
+import { colors, spacing } from "../theme/tokens";
 
 export const RegisterScreen = () => {
   const navigation = useNavigation();
@@ -66,7 +66,7 @@ export const RegisterScreen = () => {
   };
 
   return (
-    <SafeAreaView className="flex-1 bg-white">
+    <ScreenContainer style={{ backgroundColor: colors.surface }} edges={["top", "bottom"]}>
       <KeyboardAvoidingView
         behavior={Platform.OS === "ios" ? "padding" : "height"}
         className="flex-1"
@@ -79,9 +79,7 @@ export const RegisterScreen = () => {
           <View className="flex-1 justify-center px-6 py-6">
             {/* Header & Logo */}
             <View className="items-center mb-8">
-              <View className="w-20 h-20 bg-blue-100 rounded-3xl items-center justify-center mb-3 shadow-sm">
-                <Text className="text-4xl">🚀</Text>
-              </View>
+              <IconBadge icon="rocket-outline" tone="primary" size={72} iconSize={34} style={{ marginBottom: 12 }} />
               <Text className="text-3xl font-extrabold text-slate-800 tracking-tight">
                 Tạo tài khoản
               </Text>
@@ -91,7 +89,7 @@ export const RegisterScreen = () => {
             </View>
 
             {/* Form Đăng ký */}
-            <View className="w-full mb-6">
+            <AppCard style={{ width: "100%", marginBottom: spacing.lg }}>
               {/* Trường Họ tên */}
               <View className="mb-4">
                 <Text className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">
@@ -141,28 +139,14 @@ export const RegisterScreen = () => {
               </View>
 
               {/* Nút Đăng ký */}
-              <TouchableOpacity
-                activeOpacity={0.8}
+              <AppButton
+                title={loading ? "Đang tạo tài khoản..." : "Đăng ký"}
+                icon={loading ? undefined : "person-add-outline"}
                 onPress={handleRegister}
-                disabled={loading}
-                className={`w-full bg-blue-600 active:bg-blue-700 py-4 rounded-xl items-center justify-center shadow-md shadow-blue-200 ${
-                  loading ? "opacity-70" : ""
-                }`}
-              >
-                {loading ? (
-                  <View className="flex-row items-center justify-center">
-                    <ActivityIndicator size="small" color="#ffffff" />
-                    <Text className="text-white font-bold text-base ml-2">
-                      Đang tạo tài khoản...
-                    </Text>
-                  </View>
-                ) : (
-                  <Text className="text-white font-bold text-base text-center">
-                    Đăng ký
-                  </Text>
-                )}
-              </TouchableOpacity>
-            </View>
+                loading={loading}
+                style={{ width: "100%" }}
+              />
+            </AppCard>
 
             {/* Footer chuyển sang màn hình Đăng nhập */}
             <View className="flex-row justify-center items-center mt-2">
@@ -187,7 +171,7 @@ export const RegisterScreen = () => {
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
-    </SafeAreaView>
+    </ScreenContainer>
   );
 };
 

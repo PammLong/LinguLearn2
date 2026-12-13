@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useCallback, useEffect } from "react";
 import {
   View,
   Text,
@@ -8,57 +8,143 @@ import {
   Platform,
   StatusBar,
 } from "react-native";
-import { useNavigation } from "@react-navigation/native";
+import { useNavigation, useFocusEffect } from "@react-navigation/native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { signOut } from "firebase/auth";
 import { auth } from "../services/firebaseConfig";
 import { useAuthStore } from "../store/useAuthStore";
 import {
+  getCurrentISOWeekKey,
+  subscribeToWeeklyLeaderboard,
   subscribeToUserProgress,
   subscribeToRecentExercises,
 } from "../services/progressService";
+import {
+  MISTAKE_TYPE_LABELS,
+  subscribeToLearnerMistakeProfile,
+} from "../services/learnerProfileService";
+import { getFirebaseSyncErrorMessage } from "../services/firebaseError";
+import { Ionicons } from "@expo/vector-icons";
+import {
+  AppCard,
+  AppButton,
+  EmptyStateView,
+  IconBadge,
+  SectionHeader,
+  StatusBadge,
+} from "../components/ui";
+import { colors, spacing } from "../theme/tokens";
 
 export const HomeScreen = () => {
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
 
   const storeUser = useAuthStore((state) => state.user);
+  const targetLanguage = useAuthStore((state) => state.targetLanguage);
+  const currentLevel = useAuthStore((state) => state.currentLevel);
   const logoutStore = useAuthStore((state) => state.logout);
   const currentUser = auth.currentUser || storeUser;
   const uid = currentUser?.uid || "guest_user";
 
   // Lấy tên hiển thị hoặc trích xuất từ email
   const displayName =
+    storeUser?.displayName ||
     currentUser?.displayName ||
     currentUser?.email?.split("@")[0] ||
     "Học viên LinguLearn";
 
   // State tiến độ học tập và bài tập gần nhất
   const [progress, setProgress] = useState({
-    totalScore: 0,
+    totalXp: 0,
+    weeklyXp: 0,
+    accountLevel: 1,
     streakDays: 0,
     lastActive: null,
   });
+  const [leaderboardWeekKey, setLeaderboardWeekKey] = useState(
+    () => getCurrentISOWeekKey()
+  );
+  const [weeklyLeaderboard, setWeeklyLeaderboard] = useState([]);
+  const [leaderboardLoading, setLeaderboardLoading] = useState(true);
+  const [leaderboardError, setLeaderboardError] = useState("");
+  const [leaderboardRetry, setLeaderboardRetry] = useState(0);
   const [recentExercises, setRecentExercises] = useState([]);
+  const [recentLoading, setRecentLoading] = useState(true);
+  const [recentError, setRecentError] = useState("");
+  const [historyRetry, setHistoryRetry] = useState(0);
+  const [mistakeProfile, setMistakeProfile] = useState({
+    counts: {},
+    examples: {},
+  });
 
-  // 1. Lắng nghe dữ liệu thời gian thực từ Firebase Realtime Database
   useEffect(() => {
-    // Lắng nghe điểm số và streak
-    const unsubscribeProgress = subscribeToUserProgress(uid, (data) => {
-      setProgress(data);
-    });
+    const intervalId = setInterval(() => {
+      const currentWeek = getCurrentISOWeekKey();
+      setLeaderboardWeekKey((previousWeek) =>
+        previousWeek === currentWeek ? previousWeek : currentWeek
+      );
+    }, 60000);
+    return () => clearInterval(intervalId);
+  }, []);
 
-    // Lắng nghe 5 bài trắc nghiệm gần nhất
-    const unsubscribeExercises = subscribeToRecentExercises(uid, (exercises) => {
-      setRecentExercises(exercises);
-    });
+  useEffect(() => {
+    if (uid === "guest_user") {
+      setWeeklyLeaderboard([]);
+      setLeaderboardLoading(false);
+      setLeaderboardError("");
+      return undefined;
+    }
 
-    // Cleanup listeners khi component unmount
-    return () => {
-      if (typeof unsubscribeProgress === "function") unsubscribeProgress();
-      if (typeof unsubscribeExercises === "function") unsubscribeExercises();
-    };
-  }, [uid]);
+    setLeaderboardLoading(true);
+    setLeaderboardError("");
+    return subscribeToWeeklyLeaderboard(
+      leaderboardWeekKey,
+      (entries) => {
+        setWeeklyLeaderboard(entries);
+        setLeaderboardLoading(false);
+      },
+      (error) => {
+        setLeaderboardError(getFirebaseSyncErrorMessage(error));
+        setLeaderboardLoading(false);
+      }
+    );
+  }, [uid, leaderboardWeekKey, leaderboardRetry]);
+
+  // 1. Lắng nghe dữ liệu thời gian thực mỗi khi trang chủ được hiển thị
+  useFocusEffect(
+    useCallback(() => {
+      setRecentLoading(true);
+      setRecentError("");
+      // Lắng nghe điểm số và streak
+      const unsubscribeProgress = subscribeToUserProgress(uid, (data) => {
+        setProgress(data);
+      });
+
+      // Lắng nghe 5 bài trắc nghiệm gần nhất
+      const unsubscribeExercises = subscribeToRecentExercises(
+        uid,
+        (exercises) => {
+          setRecentExercises(exercises);
+          setRecentLoading(false);
+        },
+        (error) => {
+          setRecentError(getFirebaseSyncErrorMessage(error));
+          setRecentLoading(false);
+        }
+      );
+      const unsubscribeMistakes = subscribeToLearnerMistakeProfile(
+        uid,
+        setMistakeProfile,
+        (error) => console.error("Không thể tải thống kê lỗi:", error)
+      );
+
+      return () => {
+        if (typeof unsubscribeProgress === "function") unsubscribeProgress();
+        if (typeof unsubscribeExercises === "function") unsubscribeExercises();
+        if (typeof unsubscribeMistakes === "function") unsubscribeMistakes();
+      };
+    }, [uid, historyRetry, leaderboardWeekKey])
+  );
 
   // Xử lý đăng xuất tài khoản
   const handleLogout = () => {
@@ -117,214 +203,303 @@ export const HomeScreen = () => {
         }}
         showsVerticalScrollIndicator={false}
       >
-        {/* ======================================================== */}
-        {/* 1. HEADER NGƯỜI DÙNG - THIẾT KẾ RỘNG RÃI & SANG TRỌNG */}
-        {/* ======================================================== */}
-        <View className="bg-white rounded-3xl p-5 mb-5 shadow-xs border border-slate-100">
-          <View className="flex-row items-center justify-between mb-3.5">
-            <View className="flex-row items-center flex-1 mr-3">
-              {/* Avatar nổi bật */}
-              <View className="w-13 h-13 rounded-2xl bg-blue-600 items-center justify-center mr-3.5 shadow-md shadow-blue-200">
-                <Text className="text-2xl text-white">🎓</Text>
-              </View>
-
-              {/* Lời chào & Tên người dùng */}
-              <View className="flex-1">
-                <Text className="text-xs text-slate-400 font-semibold uppercase tracking-wider">
-                  Chào mừng trở lại 👋
-                </Text>
-                <Text
-                  numberOfLines={1}
-                  className="text-2xl font-black text-slate-800 tracking-tight mt-0.5"
-                >
-                  {displayName}
-                </Text>
-              </View>
+        <AppCard style={{ marginBottom: spacing.lg }}>
+          <View className="flex-row items-center">
+            <IconBadge icon="school-outline" tone="primary" size={50} iconSize={25} />
+            <View className="ml-3 flex-1">
+              <Text className="text-xs font-semibold uppercase tracking-wide text-slate-400">
+                Chào mừng trở lại
+              </Text>
+              <Text numberOfLines={1} className="mt-0.5 text-xl font-extrabold text-slate-900">
+                {displayName}
+              </Text>
             </View>
-
-            {/* Nút Đăng xuất gọn gàng */}
             <TouchableOpacity
-              activeOpacity={0.7}
+              accessibilityRole="button"
+              accessibilityLabel="Đăng xuất"
               onPress={handleLogout}
-              className="bg-red-50 border border-red-200/80 px-3.5 py-2 rounded-xl items-center justify-center"
+              className="h-10 w-10 items-center justify-center rounded-xl bg-slate-100"
             >
-              <Text className="text-red-600 text-xs font-bold">Đăng xuất</Text>
+              <Ionicons name="log-out-outline" size={19} color={colors.textSecondary} />
             </TouchableOpacity>
           </View>
 
-          {/* Dải nhãn thông tin Mục tiêu & Cấp độ */}
-          <View className="flex-row flex-wrap items-center gap-2 pt-3 border-t border-slate-100">
-            <View className="bg-blue-50 border border-blue-200/60 px-3 py-1.5 rounded-full flex-row items-center">
-              <Text className="text-xs mr-1.5">🇬🇧</Text>
-              <Text className="text-xs font-bold text-blue-700">Tiếng Anh</Text>
-            </View>
-
-            <View className="bg-amber-50 border border-amber-200/60 px-3 py-1.5 rounded-full flex-row items-center">
-              <Text className="text-xs mr-1.5">⭐</Text>
-              <Text className="text-xs font-bold text-amber-700">Cấp độ B1</Text>
-            </View>
-
-            {currentUser?.isAnonymous && (
-              <View className="bg-slate-100 border border-slate-200 px-3 py-1.5 rounded-full flex-row items-center">
-                <Text className="text-xs font-semibold text-slate-600">Khách</Text>
-              </View>
-            )}
-          </View>
-        </View>
-
-        {/* ======================================================== */}
-        {/* 2. THẺ THỐNG KÊ TIẾN ĐỘ THỜI GIAN THỰC (STATS CARDS) */}
-        {/* ======================================================== */}
-        <View className="flex-row mb-6">
-          {/* Thẻ 1: Điểm tích lũy */}
-          <View className="flex-1 bg-white rounded-2xl p-4 mr-2 border border-slate-100 shadow-xs justify-between">
-            <View className="flex-row justify-between items-start mb-2">
-              <Text className="text-xs text-slate-400 font-bold uppercase tracking-wider">
-                Điểm tích lũy
-              </Text>
-              <View className="w-8 h-8 rounded-full bg-amber-50 items-center justify-center">
-                <Text className="text-base">⭐</Text>
-              </View>
-            </View>
-            <View>
-              <Text className="text-2xl font-black text-slate-800">
-                {progress.totalScore}
-                <Text className="text-xs font-semibold text-slate-400"> pts</Text>
-              </Text>
-              <Text className="text-[11px] text-emerald-600 font-medium mt-0.5">
-                +10đ / quiz • +5đ / chat
-              </Text>
-            </View>
+          <View className="mt-4 flex-row flex-wrap items-center gap-2">
+            <StatusBadge label={targetLanguage} icon="language-outline" tone="primary" />
+            <StatusBadge label={`CEFR ${currentLevel}`} icon="ribbon-outline" tone="accent" />
+            <StatusBadge
+              label={`Level ${progress.accountLevel || 1}`}
+              icon="trophy-outline"
+              tone="streak"
+            />
+            {currentUser?.isAnonymous ? <StatusBadge label="Khách" tone="neutral" /> : null}
           </View>
 
-          {/* Thẻ 2: Chuỗi ngày học liên tiếp */}
-          <View className="flex-1 bg-white rounded-2xl p-4 ml-2 border border-slate-100 shadow-xs justify-between">
-            <View className="flex-row justify-between items-start mb-2">
-              <Text className="text-xs text-slate-400 font-bold uppercase tracking-wider">
-                Chuỗi ngày học
-              </Text>
-              <View className="w-8 h-8 rounded-full bg-orange-50 items-center justify-center">
-                <Text className="text-base">🔥</Text>
+          <View className="mt-4 flex-row border-t border-slate-100 pt-4">
+            <View className="flex-1 pr-3">
+              <View className="flex-row items-center">
+                <IconBadge icon="sparkles-outline" tone="streak" size={30} iconSize={16} />
+                <Text className="ml-2 text-xs font-semibold text-slate-500">XP tuần này</Text>
               </View>
+              <Text className="mt-1 text-2xl font-extrabold text-slate-900">
+                {Number(progress.weeklyXp || 0).toFixed(0)}
+                <Text className="text-xs font-semibold text-slate-400"> XP</Text>
+              </Text>
             </View>
-            <View>
-              <Text className="text-2xl font-black text-slate-800">
-                {progress.streakDays}
+            <View className="flex-1 border-l border-slate-100 pl-4">
+              <View className="flex-row items-center">
+                <IconBadge icon="flame-outline" tone="streak" size={30} iconSize={16} />
+                <Text className="ml-2 text-xs font-semibold text-slate-500">Chuỗi học</Text>
+              </View>
+              <Text className="mt-1 text-2xl font-extrabold text-slate-900">
+                {Number(progress.streakDays || 0)}
                 <Text className="text-xs font-semibold text-slate-400"> ngày</Text>
               </Text>
-              <Text className="text-[11px] text-orange-600 font-medium mt-0.5">
-                {progress.streakDays > 0 ? "Đang giữ chuỗi xuất sắc!" : "Học ngay để tạo chuỗi"}
-              </Text>
             </View>
           </View>
-        </View>
+        </AppCard>
+
+        <SectionHeader
+          title="Bảng xếp hạng tuần"
+          actionLabel={leaderboardWeekKey}
+        />
+        <AppCard style={{ marginBottom: spacing.lg }}>
+          {leaderboardLoading ? (
+            <View>
+              {[0, 1, 2].map((item) => (
+                <View
+                  key={item}
+                  className="mb-2 h-14 rounded-xl bg-slate-100"
+                />
+              ))}
+            </View>
+          ) : leaderboardError ? (
+            <View>
+              <Text className="text-sm leading-5 text-amber-700">
+                {leaderboardError}
+              </Text>
+              <AppButton
+                title="Thử tải lại"
+                icon="refresh-outline"
+                variant="secondary"
+                onPress={() => setLeaderboardRetry((value) => value + 1)}
+                style={{ alignSelf: "flex-start", marginTop: spacing.sm }}
+              />
+            </View>
+          ) : weeklyLeaderboard.length === 0 ? (
+            <EmptyStateView
+              icon="trophy-outline"
+              title="Chưa có xếp hạng tuần này"
+              description="Hoàn thành bài kiểm tra hoặc phiên Gia sư AI để ghi XP và xuất hiện trên bảng xếp hạng."
+              style={{ paddingVertical: spacing.md }}
+            />
+          ) : (
+            weeklyLeaderboard.map((entry, index) => {
+              const rankColor =
+                index === 0
+                  ? colors.streak
+                  : index === 1
+                    ? colors.textSecondary
+                    : "#B45309";
+              return (
+                <View
+                  key={entry.uid}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    paddingVertical: spacing.sm,
+                    borderBottomWidth:
+                      index < weeklyLeaderboard.length - 1 ? 1 : 0,
+                    borderBottomColor: colors.border,
+                  }}
+                >
+                  <View
+                    style={{
+                      width: 34,
+                      height: 34,
+                      borderRadius: 12,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor:
+                        index === 0
+                          ? colors.streakLight
+                          : colors.surfaceAlt,
+                      marginRight: spacing.md,
+                    }}
+                  >
+                    {index === 0 ? (
+                      <Ionicons name="trophy" size={17} color={rankColor} />
+                    ) : (
+                      <Text style={{ color: rankColor, fontWeight: "800" }}>
+                        {index + 1}
+                      </Text>
+                    )}
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text
+                      numberOfLines={1}
+                      className="text-sm font-bold text-slate-800"
+                    >
+                      {entry.displayName}
+                      {entry.uid === uid ? " · Bạn" : ""}
+                    </Text>
+                    <Text className="mt-0.5 text-xs text-slate-500">
+                      Level {entry.accountLevel} · CEFR {entry.cefrLevel}
+                    </Text>
+                  </View>
+                  <Text className="ml-2 text-sm font-extrabold text-indigo-700">
+                    {entry.weeklyXp} XP
+                  </Text>
+                </View>
+              );
+            })
+          )}
+        </AppCard>
+
+        {Object.keys(mistakeProfile.counts || {}).some(
+          (type) => Number(mistakeProfile.counts[type]) > 0
+        ) ? (
+          <AppCard style={{ marginBottom: spacing.lg, backgroundColor: "#FFFBEB" }}>
+            <View className="flex-row items-center">
+              <IconBadge icon="locate-outline" tone="streak" size={34} iconSize={18} />
+              <Text className="ml-2 text-sm font-bold text-amber-900">
+                Điểm cần ôn tập
+              </Text>
+            </View>
+            <Text className="mt-2 text-xs leading-5 text-amber-900">
+              {Object.entries(mistakeProfile.counts || {})
+                .filter(([, count]) => Number(count) > 0)
+                .sort((first, second) => Number(second[1]) - Number(first[1]))
+                .slice(0, 2)
+                .map(
+                  ([type, count]) =>
+                    `${MISTAKE_TYPE_LABELS[type] || type} (${count})`
+                )
+                .join(" • ")}
+            </Text>
+          </AppCard>
+        ) : null}
 
         {/* ======================================================== */}
         {/* 3. KHU VỰC HÀNH ĐỘNG NHANH (QUICK ACTIONS) */}
         {/* ======================================================== */}
-        <Text className="text-sm font-bold text-slate-700 uppercase tracking-wider mb-3">
-          Lộ trình học hôm nay
-        </Text>
+        <SectionHeader title="Hoạt động học tập" style={{ marginBottom: 10 }} />
+        <View className="mb-3 flex-row">
+          <AppCard padded={false} style={{ flex: 1, marginRight: 6 }}>
+            <TouchableOpacity
+              activeOpacity={0.82}
+              onPress={() => navigation.navigate("Chat")}
+              className="flex-1 p-4"
+            >
+              <IconBadge icon="chatbubble-ellipses-outline" tone="primary" />
+              <Text className="mt-3 text-base font-bold text-slate-900">Chat AI</Text>
+              <Text className="mt-1 text-xs leading-5 text-slate-500">
+                Hỏi đáp Việt / Anh
+              </Text>
+              <Ionicons name="arrow-forward" size={18} color={colors.primary} style={{ marginTop: 12 }} />
+            </TouchableOpacity>
+          </AppCard>
+          <AppCard padded={false} style={{ flex: 1, marginLeft: 6 }}>
+            <TouchableOpacity
+              activeOpacity={0.82}
+              onPress={() => navigation.navigate("Tutor")}
+              className="flex-1 p-4"
+            >
+              <IconBadge icon="chatbubbles-outline" tone="accent" />
+              <Text className="mt-3 text-base font-bold text-slate-900">Gia sư AI</Text>
+              <Text className="mt-1 text-xs leading-5 text-slate-500">
+                Hội thoại theo chủ đề
+              </Text>
+              <Ionicons name="arrow-forward" size={18} color={colors.accent} style={{ marginTop: 12 }} />
+            </TouchableOpacity>
+          </AppCard>
+        </View>
 
-        {/* Action 1: Gia sư AI Chat */}
-        <TouchableOpacity
-          activeOpacity={0.85}
-          onPress={() => navigation.navigate("Chat")}
-          className="bg-blue-600 rounded-3xl p-5 mb-3.5 shadow-md shadow-blue-200"
-        >
-          <View className="flex-row items-center justify-between mb-2">
-            <View className="bg-blue-500/60 px-2.5 py-1 rounded-full border border-blue-400/30">
-              <Text className="text-white text-[11px] font-bold uppercase tracking-wider">
-                Gia sư AI 24/7
+        <AppCard padded={false} style={{ marginBottom: spacing.lg }}>
+          <TouchableOpacity
+            activeOpacity={0.82}
+            onPress={() => navigation.navigate("Quiz")}
+            className="flex-row items-center p-4"
+          >
+            <IconBadge icon="reader-outline" tone="streak" size={48} iconSize={23} />
+            <View className="ml-3 flex-1">
+              <Text className="text-base font-bold text-slate-900">Kiểm tra thích ứng</Text>
+              <Text className="mt-1 text-xs leading-5 text-slate-500">
+                Luyện theo CEFR {currentLevel} và điểm cần cải thiện
               </Text>
             </View>
-            <Text className="text-2xl">🤖</Text>
-          </View>
-
-          <Text className="text-white text-lg font-bold mb-1">
-            Luyện giao tiếp & Sửa ngữ pháp
-          </Text>
-          <Text className="text-blue-100 text-xs leading-relaxed mb-4">
-            Trò chuyện tương tác với LinguTutor không lo sai câu. AI phản hồi tự nhiên và gợi ý sửa lỗi tức thì.
-          </Text>
-
-          <View className="bg-white/15 rounded-xl py-2.5 px-4 flex-row items-center justify-between border border-white/20">
-            <Text className="text-white text-xs font-bold">
-              Bắt đầu trò chuyện ngay
-            </Text>
-            <Text className="text-white font-bold text-sm">➔</Text>
-          </View>
-        </TouchableOpacity>
-
-        {/* Action 2: Trắc nghiệm thích ứng */}
-        <TouchableOpacity
-          activeOpacity={0.85}
-          onPress={() => navigation.navigate("Quiz")}
-          className="bg-white rounded-3xl p-5 mb-6 border border-slate-100 shadow-sm"
-        >
-          <View className="flex-row items-center justify-between mb-2">
-            <View className="bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-100">
-              <Text className="text-emerald-700 text-[11px] font-bold uppercase tracking-wider">
-                Thích ứng năng lực
-              </Text>
-            </View>
-            <Text className="text-2xl">📝</Text>
-          </View>
-
-          <Text className="text-slate-800 text-lg font-bold mb-1">
-            Trắc nghiệm cá nhân hóa
-          </Text>
-          <Text className="text-slate-500 text-xs leading-relaxed mb-4">
-            Đề kiểm tra tự động sinh theo trình độ B1 và tập trung củng cố các điểm yếu từ phiên hội thoại trước.
-          </Text>
-
-          <View className="bg-emerald-50 rounded-xl py-2.5 px-4 flex-row items-center justify-between border border-emerald-100">
-            <Text className="text-emerald-700 text-xs font-bold">
-              Làm bài kiểm tra ngay
-            </Text>
-            <Text className="text-emerald-700 font-bold text-sm">➔</Text>
-          </View>
-        </TouchableOpacity>
+            <Ionicons name="chevron-forward" size={20} color={colors.textMuted} />
+          </TouchableOpacity>
+        </AppCard>
 
         {/* ======================================================== */}
         {/* 4. LỊCH SỬ LUYỆN TẬP GẦN ĐÂY */}
         {/* ======================================================== */}
-        <View className="flex-row items-center justify-between mb-3">
-          <Text className="text-sm font-bold text-slate-700 uppercase tracking-wider">
-            Bài kiểm tra gần đây
-          </Text>
-          {recentExercises.length > 0 && (
-            <Text className="text-xs text-slate-400 font-medium">
-              Gần nhất {recentExercises.length} bài
-            </Text>
-          )}
-        </View>
+        <SectionHeader
+          title="Bài kiểm tra gần đây"
+          actionLabel={recentExercises.length > 0 ? `${recentExercises.length} bài` : undefined}
+        />
 
-        {recentExercises.length === 0 ? (
-          /* Trạng thái chưa có bài thi nào */
-          <View className="bg-white rounded-2xl p-6 items-center justify-center border border-slate-100 shadow-xs mb-4">
-            <View className="w-12 h-12 bg-slate-50 rounded-full items-center justify-center mb-2">
-              <Text className="text-2xl">🌱</Text>
-            </View>
-            <Text className="text-sm font-bold text-slate-700 text-center mb-0.5">
-              Chưa có lịch sử làm bài
-            </Text>
-            <Text className="text-xs text-slate-400 text-center leading-relaxed">
-              Hãy hoàn thành bài trắc nghiệm đầu tiên để lưu lại tiến trình và tích lũy điểm thưởng nhé!
-            </Text>
+        {recentLoading && recentExercises.length === 0 ? (
+          <View className="mb-4">
+            {[0, 1].map((item) => (
+              <View
+                key={item}
+                className="mb-2.5 h-20 rounded-2xl border border-slate-100 bg-white p-4"
+              >
+                <View className="mb-3 h-3 w-1/3 rounded-full bg-slate-200" />
+                <View className="h-3 w-2/3 rounded-full bg-slate-100" />
+              </View>
+            ))}
           </View>
+        ) : recentError ? (
+          <View className="mb-4 items-center rounded-2xl border border-amber-100 bg-amber-50 p-5">
+            <IconBadge icon="cloud-offline-outline" tone="warning" size={42} />
+            <Text className="mt-2 text-sm font-bold text-amber-800">
+              Chưa tải được lịch sử
+            </Text>
+            <Text className="mt-1 text-center text-xs leading-5 text-amber-700">
+              {recentError}
+            </Text>
+            <TouchableOpacity
+              onPress={() => setHistoryRetry((value) => value + 1)}
+              className="mt-3 rounded-xl bg-amber-100 px-4 py-2"
+            >
+              <Text className="text-xs font-bold text-amber-800">Thử tải lại</Text>
+            </TouchableOpacity>
+          </View>
+        ) : recentExercises.length === 0 ? (
+          /* Trạng thái chưa có bài thi nào */
+          <AppCard style={{ marginBottom: spacing.lg }}>
+            <EmptyStateView
+              icon="document-text-outline"
+              title="Chưa có lịch sử làm bài"
+              description="Hoàn thành bài kiểm tra đầu tiên để lưu tiến trình và tích lũy điểm."
+              actionLabel="Bắt đầu kiểm tra"
+              onAction={() => navigation.navigate("Quiz")}
+            />
+          </AppCard>
         ) : (
           /* Danh sách các bài tập gần đây */
           <View className="space-y-2.5">
             {recentExercises.map((exercise) => {
               const total = exercise.totalQuestions || 5;
-              const scoreVal = exercise.score || 0;
+              const scoreVal = Number(exercise.score) || 0;
+              const displayScore = Number.isInteger(scoreVal)
+                ? String(scoreVal)
+                : scoreVal.toFixed(1);
               const percentage = Math.round((scoreVal / total) * 100);
               const isHigh = percentage >= 70;
 
               return (
-                <View
+                <TouchableOpacity
                   key={exercise.id}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Xem lại bài kiểm tra ${exercise.topic || "Trắc nghiệm tổng hợp"}, ${displayScore} trên ${total}`}
+                  activeOpacity={0.78}
+                  onPress={() =>
+                    navigation.navigate("QuizReview", { exercise })
+                  }
                   className="bg-white rounded-2xl p-4 mb-2.5 flex-row items-center justify-between border border-slate-100 shadow-xs"
                 >
                   <View className="flex-row items-center flex-1 mr-3">
@@ -339,7 +514,7 @@ export const HomeScreen = () => {
                           isHigh ? "text-emerald-700" : "text-blue-700"
                         }`}
                       >
-                        {scoreVal}/{total}
+                        {displayScore}/{total}
                       </Text>
                     </View>
 
@@ -364,8 +539,12 @@ export const HomeScreen = () => {
                     </View>
                   </View>
 
-                  <Text className="text-base text-slate-300">›</Text>
-                </View>
+                  <Ionicons
+                    name="chevron-forward"
+                    size={19}
+                    color={colors.textMuted}
+                  />
+                </TouchableOpacity>
               );
             })}
           </View>

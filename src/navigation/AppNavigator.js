@@ -6,9 +6,9 @@ import { auth } from "../services/firebaseConfig";
 import { useAuthStore } from "../store/useAuthStore";
 import { LoginScreen } from "../screens/LoginScreen";
 import { RegisterScreen } from "../screens/RegisterScreen";
-import { HomeScreen } from "../screens/HomeScreen";
-import { ChatScreen } from "../screens/ChatScreen";
-import { QuizScreen } from "../screens/QuizScreen";
+import { BottomTabNavigator } from "./BottomTabNavigator";
+import { QuizReviewScreen } from "../screens/QuizReviewScreen";
+import { colors } from "../theme/tokens";
 
 const Stack = createNativeStackNavigator();
 
@@ -42,7 +42,7 @@ export const AppNavigator = () => {
   if (initializing) {
     return (
       <View className="flex-1 justify-center items-center bg-white">
-        <ActivityIndicator size="large" color="#2563eb" />
+        <ActivityIndicator size="large" color={colors.primary} />
       </View>
     );
   }
@@ -51,11 +51,13 @@ export const AppNavigator = () => {
   return (
     <Stack.Navigator screenOptions={{ headerShown: false }}>
       {activeUser ? (
-        // Khi đã đăng nhập (user tồn tại)
         <>
-          <Stack.Screen name="Home" component={HomeScreen} />
-          <Stack.Screen name="Chat" component={ChatScreen} />
-          <Stack.Screen name="Quiz" component={QuizScreen} />
+          <Stack.Screen name="MainTabs" component={BottomTabNavigator} />
+          <Stack.Screen
+            name="QuizReview"
+            component={QuizReviewScreen}
+            options={{ animation: "slide_from_right" }}
+          />
         </>
       ) : (
         // Khi chưa đăng nhập (!activeUser)

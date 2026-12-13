@@ -1,5 +1,67 @@
 import { database } from "./firebaseConfig";
-import { ref, push, set, onValue, off } from "firebase/database";
+import { ref, push, set, onValue, off, remove } from "firebase/database";
+
+const CHAT_AI_MESSAGES_PATH = (uid) => `chats/${uid}/chat_messages`;
+
+export const createChatAIMessageWrite = (uid, messageData) => {
+  if (!uid) {
+    throw new Error("Bạn cần đăng nhập để lưu lịch sử Chat AI.");
+  }
+
+  const messagesRef = ref(database, CHAT_AI_MESSAGES_PATH(uid));
+  const newMessageRef = push(messagesRef);
+  const payload = {
+    role: messageData.role,
+    text: messageData.text,
+    correctedGrammar: messageData.correctedGrammar || "",
+    explanation: messageData.explanation || "",
+    timestamp: messageData.timestamp || Date.now(),
+  };
+
+  return {
+    message: { id: newMessageRef.key, ...payload },
+    persistence: set(newMessageRef, payload),
+  };
+};
+
+export const saveChatAIMessage = async (uid, messageData) => {
+  const { message, persistence } = createChatAIMessageWrite(uid, messageData);
+  await persistence;
+  return message;
+};
+
+export const subscribeToChatAIMessages = (uid, callback, onError) => {
+  if (!uid) {
+    callback([]);
+    return () => {};
+  }
+
+  const messagesRef = ref(database, CHAT_AI_MESSAGES_PATH(uid));
+  const unsubscribe = onValue(
+    messagesRef,
+    (snapshot) => {
+      const rawData = snapshot.val() || {};
+      const messages = Object.keys(rawData)
+        .map((key) => ({ id: key, ...rawData[key] }))
+        .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+      callback(messages);
+    },
+    (error) => {
+      console.error("Lỗi tải lịch sử Chat AI:", error);
+      if (onError) onError(error);
+    }
+  );
+
+  return unsubscribe;
+};
+
+export const clearChatAIHistory = async (uid) => {
+  if (!uid) {
+    throw new Error("Bạn cần đăng nhập để xóa lịch sử Chat AI.");
+  }
+
+  await remove(ref(database, CHAT_AI_MESSAGES_PATH(uid)));
+};
 
 /**
  * 1. Lưu tin nhắn mới vào Firebase Realtime Database

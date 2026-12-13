@@ -1,331 +1,352 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
-  View,
-  Text,
-  TextInput,
-  TouchableOpacity,
+  ActivityIndicator,
+  Alert,
   FlatList,
   KeyboardAvoidingView,
   Platform,
-  ActivityIndicator,
-  Alert,
-  StatusBar,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
 } from "react-native";
-import { useNavigation, useRoute } from "@react-navigation/native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { auth } from "../services/firebaseConfig";
+import { getFirebaseSyncErrorMessage } from "../services/firebaseError";
 import { useAuthStore } from "../store/useAuthStore";
-import { saveMessage, subscribeToMessages } from "../services/chatService";
-import { sendMessageToTutor } from "../services/llmService";
-import { updateUserProgress } from "../services/progressService";
+import { subscribeToLearnerMistakeProfile } from "../services/learnerProfileService";
+import {
+  clearChatAIHistory,
+  createChatAIMessageWrite,
+  subscribeToChatAIMessages,
+} from "../services/chatService";
+import { generalChat } from "../services/llmService";
+import { Ionicons } from "@expo/vector-icons";
+import {
+  AppHeader,
+  EmptyStateView,
+} from "../components/ui";
+import { colors } from "../theme/tokens";
 
-export const ChatScreen = (props) => {
-  const hookNavigation = useNavigation();
-  const hookRoute = useRoute();
-  const navigation = props.navigation || hookNavigation;
-  const route = props.route || hookRoute;
+const QUICK_PROMPTS = [
+  "Giải thích thì hiện tại hoàn thành",
+  "Cho ví dụ về câu điều kiện",
+  "Dịch câu này tự nhiên sang tiếng Anh",
+];
 
+const mergeMessages = (currentMessages, incomingMessages) => {
+  if (incomingMessages.length === 0) return [];
+  const byId = new Map(currentMessages.map((message) => [message.id, message]));
+  incomingMessages.forEach((message) => byId.set(message.id, message));
+  return Array.from(byId.values()).sort(
+    (first, second) => (first.timestamp || 0) - (second.timestamp || 0)
+  );
+};
+
+export const ChatScreen = () => {
   const insets = useSafeAreaInsets();
   const flatListRef = useRef(null);
-
-  // 1. Thông tin người dùng & phiên học
   const storeUser = useAuthStore((state) => state.user);
-  const currentUser = auth.currentUser || storeUser;
-  const uid = currentUser?.uid || route.params?.uid || "guest_user";
-  const sessionId = route.params?.sessionId || "default_session";
-  const targetLanguage = route.params?.targetLanguage || "English";
-  const userLevel = route.params?.level || "B1";
-
-  // 2. State quản lý tin nhắn và trạng thái giao diện
+  const cefrLevel = useAuthStore((state) => state.currentLevel);
+  const uid = auth.currentUser?.uid || storeUser?.uid;
   const [messages, setMessages] = useState([]);
   const [inputText, setInputText] = useState("");
-  const [loadingAi, setLoadingAi] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const [aiError, setAiError] = useState("");
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const [historyRetry, setHistoryRetry] = useState(0);
+  const [mistakeProfile, setMistakeProfile] = useState({
+    counts: {},
+    examples: {},
+  });
 
-  // 3. Lắng nghe lịch sử tin nhắn thời gian thực từ Firebase Realtime Database
   useEffect(() => {
-    const unsubscribe = subscribeToMessages(uid, sessionId, (realtimeMessages) => {
-      if (realtimeMessages && realtimeMessages.length > 0) {
-        setMessages(realtimeMessages);
-      }
-    });
+    setMessages([]);
+    if (!uid) {
+      setHistoryLoading(false);
+      setHistoryError("Đăng nhập để lưu và xem lại lịch sử Chat AI.");
+      return undefined;
+    }
 
-    return () => {
-      if (typeof unsubscribe === "function") {
-        unsubscribe();
-      }
-    };
-  }, [uid, sessionId]);
-
-  // 4. Xử lý gửi tin nhắn của người học và nhận phản hồi từ AI
-  const handleSendMessage = async () => {
-    const textToSend = inputText.trim();
-    if (!textToSend || loadingAi) return;
-
-    // Xóa ô nhập liệu ngay để tối ưu trải nghiệm gõ phím
-    setInputText("");
-
-    const userMessageItem = {
-      id: "usr_" + Date.now(),
-      role: "user",
-      text: textToSend,
-      timestamp: Date.now(),
-    };
-
-    // Cập nhật giao diện ngay lập tức
-    setMessages((prev) => [...prev, userMessageItem]);
-
-    // Bật trạng thái đang chờ AI phản hồi
-    setLoadingAi(true);
-
-    try {
-      // 4.1 Lưu tin nhắn người dùng lên Firebase (nếu lỗi quyền thì bỏ qua, app vẫn hoạt động)
-      saveMessage(uid, sessionId, {
-        role: "user",
-        text: textToSend,
-        timestamp: userMessageItem.timestamp,
-      }).catch((err) => console.warn("Lưu tin nhắn user lên Firebase không thành công:", err));
-
-      // 4.2 Chuẩn bị ngữ cảnh 10 tin nhắn gần nhất cho Gemini
-      const recentHistory = messages.slice(-10).map((msg) => ({
-        role: msg.role === "user" ? "user" : "model",
-        text: msg.text,
-      }));
-
-      // 4.3 Gọi dịch vụ Gemini LLM (gemini-2.5-flash)
-      const aiResponse = await sendMessageToTutor(
-        textToSend,
-        targetLanguage,
-        userLevel,
-        recentHistory
-      );
-
-      const aiMessageItem = {
-        id: "ai_" + Date.now(),
-        role: "ai",
-        text: aiResponse.reply || "I am glad to chat with you!",
-        correctedGrammar: aiResponse.correctedGrammar || "",
-        explanation: aiResponse.explanation || "",
-        timestamp: Date.now(),
-      };
-
-      // Cập nhật giao diện tin nhắn của AI
-      setMessages((prev) => [...prev, aiMessageItem]);
-
-      // 4.4 Lưu phản hồi của AI vào Firebase (bất đồng bộ)
-      saveMessage(uid, sessionId, {
-        role: "ai",
-        text: aiMessageItem.text,
-        correctedGrammar: aiMessageItem.correctedGrammar,
-        explanation: aiMessageItem.explanation,
-        timestamp: aiMessageItem.timestamp,
-      }).catch((err) => console.warn("Lưu tin nhắn AI lên Firebase không thành công:", err));
-
-      // 4.5 Thưởng +5 điểm tích lũy khi tương tác với gia sư AI
-      if (uid && !uid.startsWith("guest_")) {
-        updateUserProgress(uid, 5).catch((err) =>
-          console.warn("Không thể cộng điểm chat:", err)
+    setHistoryLoading(true);
+    setHistoryError("");
+    return subscribeToChatAIMessages(
+      uid,
+      (incomingMessages) => {
+        setMessages((currentMessages) =>
+          mergeMessages(currentMessages, incomingMessages)
         );
+        setHistoryLoading(false);
+      },
+      () => {
+        setHistoryLoading(false);
+        setHistoryError("Không thể tải lịch sử. Kiểm tra mạng hoặc quyền Firebase.");
       }
+    );
+  }, [uid, historyRetry]);
+
+  useEffect(() => {
+    if (!uid) {
+      setMistakeProfile({ counts: {}, examples: {} });
+      return undefined;
+    }
+    return subscribeToLearnerMistakeProfile(
+      uid,
+      setMistakeProfile,
+      (error) => console.error("Không thể tải điểm yếu cho Chat AI:", error)
+    );
+  }, [uid]);
+
+  const handleClearHistory = () => {
+    Alert.alert("Xóa đoạn chat?", "Toàn bộ lịch sử Chat AI sẽ bị xóa.", [
+      { text: "Hủy", style: "cancel" },
+      {
+        text: "Xóa",
+        style: "destructive",
+        onPress: async () => {
+          try {
+            await clearChatAIHistory(uid);
+            setMessages([]);
+            setHistoryError("");
+          } catch (error) {
+            Alert.alert(
+              "Không thể xóa lịch sử",
+              error.message || "Kiểm tra kết nối và quyền truy cập Firebase."
+            );
+          }
+        },
+      },
+    ]);
+  };
+
+  const handleSend = async () => {
+    const text = inputText.trim();
+    if (!text || loading) return;
+    if (!uid) {
+      Alert.alert("Cần đăng nhập", "Đăng nhập để sử dụng Chat AI và lưu lịch sử.");
+      return;
+    }
+
+    setInputText("");
+    setLoading(true);
+    setAiError("");
+    try {
+      const userWrite = createChatAIMessageWrite(uid, {
+        role: "user",
+        text,
+      });
+      setMessages((current) => mergeMessages(current, [userWrite.message]));
+      userWrite.persistence.catch((error) => {
+        console.error("Không thể lưu tin nhắn Chat AI:", error);
+        setHistoryError(getFirebaseSyncErrorMessage(error));
+      });
+
+      const response = await generalChat(
+        text,
+        messages.map(({ role, text: messageText }) => ({
+          role,
+          text: messageText,
+        })),
+        cefrLevel,
+        mistakeProfile
+      );
+      const assistantWrite = createChatAIMessageWrite(uid, {
+        role: "model",
+        text: response.reply,
+        correctedGrammar: response.correctedGrammar,
+        explanation: response.explanation,
+      });
+      setMessages((current) =>
+        mergeMessages(current, [assistantWrite.message])
+      );
+      assistantWrite.persistence.catch((error) => {
+        console.error("Không thể lưu phản hồi Chat AI:", error);
+        setHistoryError(getFirebaseSyncErrorMessage(error));
+      });
     } catch (error) {
-      console.error("Lỗi quy trình chat:", error);
-      Alert.alert(
-        "Sự cố kết nối",
-        error.message || "Không thể nhận phản hồi từ gia sư AI. Vui lòng kiểm tra lại mạng hoặc API Key!"
+      console.error("Lỗi Chat AI:", error);
+      setInputText(text);
+      setAiError(
+        error.message?.includes("Network request failed")
+          ? "Không có kết nối mạng. Kiểm tra internet rồi thử lại."
+          : error.message || "Đã có lỗi xảy ra. Vui lòng thử lại."
       );
     } finally {
-      setLoadingAi(false);
+      setLoading(false);
     }
   };
 
-  // 5. Render từng bong bóng tin nhắn
-  const renderMessageItem = ({ item }) => {
+  const renderMessage = ({ item }) => {
     const isUser = item.role === "user";
-    const hasGrammarFeedback =
-      !isUser &&
-      (Boolean(item.correctedGrammar?.trim()) || Boolean(item.explanation?.trim()));
-
-    // Định dạng giờ hiển thị ngắn gọn (HH:mm)
-    const formattedTime = item.timestamp
-      ? new Date(item.timestamp).toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-        })
-      : "";
-
     return (
       <View
-        className={`my-2 max-w-[85%] ${
+        className={`my-2 max-w-[88%] ${
           isUser ? "self-end items-end" : "self-start items-start"
         }`}
       >
-        {/* Bong bóng nội dung chính */}
         <View
-          className={`px-4 py-3 rounded-2xl shadow-xs ${
+          className={`rounded-2xl px-4 py-3 ${
             isUser
               ? "bg-blue-600 rounded-tr-sm"
               : "bg-white border border-slate-200 rounded-tl-sm"
           }`}
         >
-          <Text
-            className={`text-base leading-relaxed ${
-              isUser ? "text-white font-normal" : "text-slate-800 font-normal"
-            }`}
-          >
+          <Text className={isUser ? "text-white text-base" : "text-slate-800 text-base"}>
             {item.text}
           </Text>
         </View>
-
-        {/* Khung gợi ý sửa lỗi ngữ pháp nổi bật (Dành cho tin nhắn của AI) */}
-        {hasGrammarFeedback && (
-          <View className="bg-amber-50 border border-amber-300 rounded-xl p-3.5 mt-2 shadow-xs w-full">
-            <View className="flex-row items-center mb-1.5">
-              <Text className="text-amber-800 font-bold text-xs uppercase tracking-wide">
-                💡 Gợi ý chuẩn ngữ pháp
+        {!isUser && (item.correctedGrammar || item.explanation) ? (
+          <View className="w-full mt-2 rounded-xl border border-amber-200 bg-amber-50 p-3">
+            {item.correctedGrammar ? (
+              <Text className="text-sm font-semibold text-emerald-700">
+                Gợi ý: {item.correctedGrammar}
               </Text>
-            </View>
-
-            {Boolean(item.correctedGrammar?.trim()) && (
-              <View className="mb-1">
-                <Text className="text-xs text-slate-500 font-medium">Câu gợi ý tự nhiên hơn:</Text>
-                <Text className="text-emerald-700 font-semibold text-sm mt-0.5">
-                  ✓ {item.correctedGrammar}
-                </Text>
-              </View>
-            )}
-
-            {Boolean(item.explanation?.trim()) && (
-              <View className="mt-1 pt-1 border-t border-amber-200/60">
-                <Text className="text-xs text-slate-600 italic leading-relaxed">
-                  {item.explanation}
-                </Text>
-              </View>
-            )}
+            ) : null}
+            {item.explanation ? (
+              <Text className="mt-1 text-xs leading-5 text-slate-600">
+                {item.explanation}
+              </Text>
+            ) : null}
           </View>
-        )}
-
-        {/* Thời gian gửi tin */}
-        {Boolean(formattedTime) && (
-          <Text className="text-[10px] text-slate-400 mt-1 px-1">
-            {formattedTime}
-          </Text>
-        )}
+        ) : null}
       </View>
     );
   };
 
-  const topSafePadding =
-    Math.max(
-      insets.top,
-      Platform.OS === "android" ? (StatusBar.currentHeight || 28) : 20
-    ) + 6;
-
   return (
-    <View className="flex-1 bg-slate-50">
-      {/* Header màn hình Chat với Safe Area đầy đủ */}
-      <View
-        style={{ paddingTop: topSafePadding }}
-        className="bg-white px-4 pb-3 border-b border-slate-200 flex-row items-center justify-between shadow-xs"
-      >
-        <View className="flex-row items-center">
+    <View className="flex-1 bg-slate-50" style={{ paddingTop: insets.top }}>
+      <AppHeader
+        title="Chat AI"
+        subtitle="Hỏi đáp, ngữ pháp, từ vựng hoặc trò chuyện"
+        right={
           <TouchableOpacity
-            activeOpacity={0.7}
-            onPress={() => navigation.goBack()}
-            className="mr-3 w-10 h-10 rounded-full bg-slate-100 items-center justify-center"
+            accessibilityRole="button"
+            accessibilityLabel="Làm mới đoạn chat"
+            onPress={handleClearHistory}
+            disabled={!messages.length || loading}
+            className="h-10 w-10 items-center justify-center rounded-xl bg-slate-100"
+            style={{ opacity: !messages.length || loading ? 0.45 : 1 }}
           >
-            <Text className="text-slate-700 font-bold text-xl leading-none">‹</Text>
+            <Ionicons name="refresh-outline" size={19} color={colors.textSecondary} />
           </TouchableOpacity>
+        }
+      />
 
-          <View className="w-10 h-10 rounded-full bg-blue-100 items-center justify-center mr-3">
-            <Text className="text-xl">🤖</Text>
-          </View>
-
-          <View>
-            <Text className="font-bold text-slate-800 text-base">LinguTutor AI</Text>
-            <View className="flex-row items-center">
-              <View className="w-2 h-2 rounded-full bg-emerald-500 mr-1.5" />
-              <Text className="text-xs text-slate-500 font-medium">
-                {targetLanguage} • Trình độ {userLevel}
-              </Text>
-            </View>
-          </View>
+      {historyError ? (
+        <View className="mx-4 mt-3 flex-row items-center justify-between rounded-xl border border-amber-200 bg-amber-50 p-3">
+          <Text className="flex-1 text-xs leading-5 text-amber-800">
+            {historyError}
+          </Text>
+          <TouchableOpacity
+            onPress={() => setHistoryRetry((value) => value + 1)}
+            className="ml-3 rounded-lg bg-amber-100 px-3 py-2"
+          >
+            <Text className="text-xs font-bold text-amber-800">Thử lại</Text>
+          </TouchableOpacity>
         </View>
-
-        <View className="bg-blue-50 px-2.5 py-1 rounded-full border border-blue-100">
-          <Text className="text-blue-700 font-semibold text-xs">24/7</Text>
+      ) : null}
+      {aiError ? (
+        <View className="mx-4 mt-3 flex-row items-center justify-between rounded-xl border border-red-100 bg-red-50 p-3">
+          <Text className="flex-1 text-xs leading-5 text-red-700">{aiError}</Text>
+          <TouchableOpacity
+            onPress={handleSend}
+            disabled={!inputText.trim() || loading}
+            className="ml-3 rounded-lg bg-red-100 px-3 py-2"
+          >
+            <Text className="text-xs font-bold text-red-700">Thử lại</Text>
+          </TouchableOpacity>
         </View>
-      </View>
+      ) : null}
+      {!messages.length && !historyLoading ? (
+        <View className="flex-row flex-wrap px-4 pt-3">
+          {QUICK_PROMPTS.map((prompt) => (
+            <TouchableOpacity
+              key={prompt}
+              onPress={() => {
+                setInputText(prompt);
+                setAiError("");
+              }}
+              className="mb-2 mr-2 rounded-full border border-blue-100 bg-blue-50 px-3 py-2"
+            >
+              <Text className="text-xs font-medium text-blue-700">{prompt}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+      ) : null}
 
       <KeyboardAvoidingView
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-        keyboardVerticalOffset={Platform.OS === "ios" ? 10 : 0}
         className="flex-1"
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
       >
-        {/* Danh sách tin nhắn */}
         <FlatList
           ref={flatListRef}
           data={messages}
-          keyExtractor={(item) => item.id || String(item.timestamp)}
-          renderItem={renderMessageItem}
+          keyExtractor={(item) => item.id}
+          renderItem={renderMessage}
           contentContainerStyle={{
+            flexGrow: 1,
+            justifyContent: messages.length ? "flex-start" : "center",
             paddingHorizontal: 16,
             paddingVertical: 12,
-            flexGrow: 1,
-            justifyContent: messages.length === 0 ? "center" : "flex-start",
           }}
-          showsVerticalScrollIndicator={false}
           onContentSizeChange={() => flatListRef.current?.scrollToEnd({ animated: true })}
-          onLayout={() => flatListRef.current?.scrollToEnd({ animated: true })}
           ListEmptyComponent={
-            <View className="items-center justify-center py-12 px-6">
-              <View className="w-16 h-16 bg-blue-50 rounded-full items-center justify-center mb-3">
-                <Text className="text-3xl">💬</Text>
+            historyLoading ? (
+              <View className="w-full px-3 py-8">
+                {[0, 1, 2].map((item) => (
+                  <View
+                    key={item}
+                    className={`mb-4 h-14 rounded-2xl bg-slate-200 ${
+                      item === 1 ? "self-end w-3/4" : "self-start w-5/6"
+                    }`}
+                  />
+                ))}
               </View>
-              <Text className="text-base font-bold text-slate-700 text-center">
-                Bắt đầu hội thoại với LinguTutor!
-              </Text>
-              <Text className="text-xs text-slate-400 text-center mt-1 leading-relaxed">
-                Hãy gửi một câu tiếng Anh bất kỳ. Gia sư AI sẽ phản hồi tự nhiên và gợi ý sửa ngữ pháp chi tiết cho bạn.
-              </Text>
-            </View>
+            ) : (
+              <View className="items-center px-6 py-10">
+                <EmptyStateView
+                  icon="chatbubble-ellipses-outline"
+                  title="Bạn muốn tìm hiểu điều gì?"
+                  description="Hỏi bằng tiếng Việt hoặc tiếng Anh. Chat AI sẽ trả lời theo ngôn ngữ và ngữ cảnh của bạn."
+                  tone="primary"
+                />
+              </View>
+            )
           }
         />
-
-        {/* Loading khi gia sư AI đang suy nghĩ */}
-        {loadingAi && (
-          <View className="flex-row items-center px-4 py-2 self-start bg-slate-100 rounded-full mx-4 mb-2">
-            <ActivityIndicator size="small" color="#2563eb" />
-            <Text className="text-xs text-slate-500 font-medium ml-2 italic">
-              LinguTutor đang phản hồi...
-            </Text>
+        {loading ? (
+          <View className="flex-row items-center px-5 pb-2">
+            <ActivityIndicator size="small" color={colors.primary} />
+            <Text className="ml-2 text-xs text-slate-500">Chat AI đang trả lời...</Text>
           </View>
-        )}
-
-        {/* Thanh nhập liệu (Input Bar) */}
+        ) : null}
         <View
+          className="flex-row items-end border-t border-slate-200 bg-white p-3"
           style={{ paddingBottom: Math.max(insets.bottom, 12) }}
-          className="p-3 bg-white border-t border-slate-200 flex-row items-center"
         >
           <TextInput
-            className="flex-1 bg-slate-100 rounded-2xl px-4 py-3 text-slate-800 text-sm mr-2 max-h-24"
-            placeholder={`Nói gì đó bằng ${targetLanguage}...`}
+            className="mr-2 max-h-24 flex-1 rounded-2xl bg-slate-100 px-4 py-3 text-sm text-slate-800"
+            placeholder="Nhập câu hỏi hoặc tin nhắn..."
             placeholderTextColor="#94a3b8"
             value={inputText}
-            onChangeText={setInputText}
+            onChangeText={(text) => {
+              setInputText(text);
+              setAiError("");
+            }}
             multiline
-            returnKeyType="default"
+            editable={!loading}
           />
-
           <TouchableOpacity
-            activeOpacity={0.8}
-            onPress={handleSendMessage}
-            disabled={!inputText.trim() || loadingAi}
-            className="w-11 h-11 rounded-2xl items-center justify-center bg-blue-600"
-            style={{ opacity: !inputText.trim() || loadingAi ? 0.4 : 1 }}
+            onPress={handleSend}
+            disabled={!inputText.trim() || loading}
+            className="h-11 w-11 items-center justify-center rounded-2xl bg-blue-600"
+            style={{ opacity: !inputText.trim() || loading ? 0.45 : 1 }}
           >
-            {loadingAi ? (
+            {loading ? (
               <ActivityIndicator size="small" color="#ffffff" />
             ) : (
-              <Text className="text-white font-bold text-base">➤</Text>
+              <Ionicons name="send" size={17} color="#ffffff" />
             )}
           </TouchableOpacity>
         </View>
