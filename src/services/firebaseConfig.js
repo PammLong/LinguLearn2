@@ -11,7 +11,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 const firebaseConfig = {
   apiKey: process.env.EXPO_PUBLIC_FIREBASE_API_KEY || "AIzaSyDORFdVD8OzSuePfo3FppeCitsXMvtCGLk",
   authDomain: process.env.EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN || "linggulearn2.firebaseapp.com",
-  databaseURL: process.env.EXPO_PUBLIC_FIREBASE_DATABASE_URL || "https://linggulearn2-default-rtdb.firebaseio.com",
+  databaseURL: process.env.EXPO_PUBLIC_FIREBASE_DATABASE_URL || "https://linggulearn2-default-rtdb.asia-southeast1.firebasedatabase.app",
   projectId: process.env.EXPO_PUBLIC_FIREBASE_PROJECT_ID || "linggulearn2",
   storageBucket: process.env.EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET || "linggulearn2.firebasestorage.app",
   messagingSenderId: process.env.EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID || "466691330023",

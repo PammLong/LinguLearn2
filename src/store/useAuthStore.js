@@ -5,12 +5,35 @@ export const useAuthStore = create((set) => ({
   isAuthenticated: false,
   isLoading: false,
   targetLanguage: "Tiếng Anh",
-  currentLevel: "B1",
+  currentLevel: "A1",
 
-  setUser: (user) => set({ user, isAuthenticated: !!user }),
+  setUser: (user) =>
+    set({
+      user,
+      isAuthenticated: !!user,
+      currentLevel: user?.currentLevel || "A1",
+      targetLanguage: user?.targetLanguage || "English",
+    }),
+  updateUserProfile: (profile) =>
+    set((state) => ({
+      user: {
+        ...(state.user || {}),
+        ...profile,
+      },
+    })),
   setLoading: (isLoading) => set({ isLoading }),
   setTargetLanguage: (targetLanguage) => set({ targetLanguage }),
-  setCurrentLevel: (currentLevel) => set({ currentLevel }),
-  logout: () => set({ user: null, isAuthenticated: false }),
+  setCurrentLevel: (currentLevel) =>
+    set((state) => ({
+      currentLevel,
+      user: state.user ? { ...state.user, currentLevel } : null,
+    })),
+  logout: () =>
+    set({
+      user: null,
+      isAuthenticated: false,
+      currentLevel: "A1",
+      targetLanguage: "English",
+    }),
 }));
 

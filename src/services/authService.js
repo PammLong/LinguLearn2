@@ -2,8 +2,9 @@ import {
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
   signOut,
+  updateProfile,
 } from "firebase/auth";
-import { ref, set, get } from "firebase/database";
+import { ref, set, get, update } from "firebase/database";
 import { auth, database } from "./firebaseConfig";
 
 /**
@@ -121,12 +122,26 @@ export const loginUser = async (email, password) => {
       console.warn("Không thể lấy profile người dùng từ Realtime DB:", readError);
     }
 
+    let savedCefrLevel = profileData?.currentLevel;
+    if (!savedCefrLevel) {
+      try {
+        const progressLevelSnapshot = await get(
+          ref(database, `userProgress/${user.uid}/cefrLevel`)
+        );
+        if (progressLevelSnapshot.exists()) {
+          savedCefrLevel = progressLevelSnapshot.val();
+        }
+      } catch (readError) {
+        console.warn("Không thể lấy CEFR từ userProgress:", readError);
+      }
+    }
+
     const resultUser = {
       uid: user.uid,
       email: user.email,
       displayName: profileData?.displayName || user.displayName || "Học viên LinguLearn",
       targetLanguage: profileData?.targetLanguage || "English",
-      currentLevel: profileData?.currentLevel || "A1",
+      currentLevel: savedCefrLevel || "A1",
     };
 
     // Trả về cả dạng phẳng (user.email) và nested (user.user.email)
@@ -154,4 +169,29 @@ export const logoutUser = async () => {
     console.error("Lỗi logoutUser:", error);
     throw new Error("Đăng xuất thất bại. Vui lòng thử lại!");
   }
+};
+
+export const updateLearnerDisplayName = async (uid, displayName) => {
+  const normalizedName = String(displayName || "").trim();
+  if (!uid) throw new Error("Không tìm thấy tài khoản cần cập nhật.");
+  if (!normalizedName) throw new Error("Tên hiển thị không được để trống.");
+  if (normalizedName.length > 40) {
+    throw new Error("Tên hiển thị không được dài quá 40 ký tự.");
+  }
+
+  await update(ref(database), {
+    [`users/${uid}/displayName`]: normalizedName,
+  });
+
+  const authUser = auth.currentUser?.uid === uid ? auth.currentUser : null;
+  let authProfileSynced = true;
+  if (authUser) {
+    try {
+      await updateProfile(authUser, { displayName: normalizedName });
+    } catch {
+      authProfileSynced = false;
+    }
+  }
+
+  return { displayName: normalizedName, authProfileSynced };
 };

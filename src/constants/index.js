@@ -1,3 +1,5 @@
+import { colors } from "../theme/tokens";
+
 export const CEFR_LEVELS = [
   { id: 'A1', label: 'Cơ bản (A1)', description: 'Mới bắt đầu làm quen' },
   { id: 'A2', label: 'Sơ cấp (A2)', description: 'Giao tiếp tình huống đơn giản' },
@@ -15,13 +17,13 @@ export const TOPICS = [
 ];
 
 export const THEME_COLORS = {
-  primary: '#3b82f6',
-  secondary: '#10b981',
-  accent: '#f59e0b',
-  danger: '#ef4444',
-  background: '#f8fafc',
-  card: '#ffffff',
-  text: '#1e293b',
-  textMuted: '#64748b',
+  primary: colors.primary,
+  secondary: colors.accent,
+  accent: colors.streak,
+  danger: colors.danger,
+  background: colors.background,
+  card: colors.surface,
+  text: colors.textPrimary,
+  textMuted: colors.textMuted,
 };
 

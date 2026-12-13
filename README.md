@@ -28,9 +28,10 @@
 
 ## ✨ Tính năng nổi bật (Key Features)
 
-- 🤖 **Gia sư ảo AI thông minh (LinguTutor):** Trò chuyện tương tác đa ngữ cảnh (phỏng vấn, du lịch, đời sống thường nhật). Gia sư phản hồi tự nhiên, khuyến khích học viên mở rộng câu chuyện.
-- 💡 **Phân tích & Sửa lỗi ngữ pháp tức thì:** Mỗi khi học viên mắc lỗi ngữ pháp hay dùng từ chưa chuẩn bản xứ, AI sẽ ngay lập tức gắn thẻ góp ý, giải thích chi tiết quy tắc bằng tiếng Việt và cung cấp mẫu câu chuẩn xác.
-- 📝 **Sinh bài tập trắc nghiệm theo năng lực (Adaptive Quiz):** Tự động sinh đề kiểm tra 4 lựa chọn (A, B, C, D) theo chuẩn khung tham chiếu CEFR (A1, A2, B1, B2, C1) với phần giải thích chi tiết đáp án.
+- 💬 **Chat AI hỏi đáp linh hoạt:** Hỏi đáp, tìm hiểu ngữ pháp/từ vựng hoặc trò chuyện tự do bằng tiếng Việt và tiếng Anh. Lịch sử được lưu trong `chats/{uid}/chat_messages`.
+- 🗣️ **Gia sư AI luyện hội thoại:** Chọn chủ đề, trò chuyện hoàn toàn bằng tiếng Anh và kết thúc buổi học để nhận điểm tổng quan, điểm mạnh, lỗi cần sửa và mẫu câu đề xuất. Phiên được lưu trong `tutorSessions/{uid}`.
+- 📝 **Kiểm tra thích ứng đa dạng:** Chọn số lượng câu và luyện trắc nghiệm, điền từ hoặc dịch Anh → Việt; câu trả lời được chấm ngay, câu dịch được AI đánh giá ngữ nghĩa. Đề và giải thích bám theo CEFR (A1–C1), có chế độ ôn điểm yếu cá nhân.
+- 🎯 **Gợi ý hội thoại & hồ sơ năng lực:** Gia sư AI gợi ý câu trả lời tiếng Anh kèm nghĩa tiếng Việt; lỗi sai từ quiz và phiên Gia sư được tổng hợp theo nhóm để cá nhân hóa bài ôn tập.
 - ⚡ **Đồng bộ thời gian thực với Firebase:** Lưu trữ toàn bộ lịch sử tin nhắn trò chuyện, tiến độ làm bài tập và điểm số lên Firebase Real-time Database.
 - 🎨 **Giao diện hiện đại & Mobile-first:** Tận dụng hệ thống Utility Classes từ NativeWind (Tailwind CSS) giúp ứng dụng có giao diện mượt mà, đồng bộ và tối ưu thao tác trên thiết bị di động.
 - 🐻 **Quản lý trạng thái nhẹ & hiệu quả với Zustand:** Giảm tải re-render không cần thiết, quản lý phiên đăng nhập và luồng dữ liệu mượt mà.
@@ -44,10 +45,43 @@
 | **Mobile Core** | React Native, Expo (SDK 52) | Nền tảng phát triển ứng dụng di động đa nền tảng (iOS & Android) |
 | **Styling** | NativeWind v4, Tailwind CSS | Xây dựng giao diện UI tiện lợi qua utility classes |
 | **Navigation** | React Navigation (Native Stack, Bottom Tabs) | Quản lý luồng chuyển trang và thanh điều hướng chính |
-| **State Management**| Zustand | Quản lý trạng thái toàn cục (Auth, Chat Session, Quiz Engine) |
-| **Artificial Intelligence** | Google Gemini API (`@google/generative-ai`) | Đóng vai trò gia sư AI, sửa lỗi ngữ pháp và sinh đề trắc nghiệm |
+| **State Management**| Zustand | Quản lý trạng thái xác thực và hồ sơ học viên |
+| **Artificial Intelligence** | Google Gemini API | Chat AI song ngữ, hội thoại theo chủ đề, phân tích buổi học và sinh đề |
 | **Backend & Cloud** | Firebase Authentication, Real-time Database | Xác thực người dùng, lưu trữ dữ liệu hội thoại và kết quả học tập |
 | **Local Storage** | AsyncStorage | Lưu trữ phiên đăng nhập và thiết lập ngoại tuyến trên máy khách |
+
+Các tác vụ Gemini được tập trung trong `src/services/llmService.js` (`generalChat`,
+`tutorReply`, `evaluateTutorSession`, `generateExercises` và `gradeTranslations`).
+Cấp độ tài khoản nằm ở `users/{uid}/currentLevel`; thống kê điểm yếu được lưu dưới
+`userProgress/{uid}/mistakeProfile`, theo cùng Rules owner-only hiện có.
+
+## 🎨 Design System & UI Kit
+
+Design tokens dùng chung nằm trong `src/theme/tokens.js` (màu sắc, typography,
+spacing, radius và shadow). Component UI được export từ `src/components/ui`:
+`ScreenContainer`, `AppHeader`, `AppCard`, `AppButton`, `StatusBadge`,
+`SectionHeader`, `StatTile`, `EmptyStateView` và `IconBadge`. Icon giao diện sử
+dụng Ionicons từ `@expo/vector-icons`.
+
+Ví dụ dùng trong màn hình mới:
+
+```jsx
+import { AppButton, AppCard, IconBadge } from "../components/ui";
+import { colors, spacing } from "../theme/tokens";
+
+<AppCard style={{ marginBottom: spacing.lg }}>
+  <IconBadge icon="book-outline" tone="primary" />
+  <AppButton
+    title="Bắt đầu học"
+    icon="arrow-forward"
+    onPress={onStart}
+    style={{ backgroundColor: colors.primary }}
+  />
+</AppCard>
+```
+
+NativeWind giữ các utility class hiện có nhưng ánh xạ xanh dương sang Indigo và
+xanh lá sang Teal theo cùng bảng màu.
 
 ---
 
@@ -95,7 +129,7 @@ Mở file `.env` và điền các khóa cấu hình thực tế của bạn:
 # -------------------------------------------------------------
 EXPO_PUBLIC_FIREBASE_API_KEY=AIzaSy...
 EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN=your-app-id.firebaseapp.com
-EXPO_PUBLIC_FIREBASE_DATABASE_URL=https://your-app-id-default-rtdb.firebaseio.com
+EXPO_PUBLIC_FIREBASE_DATABASE_URL=https://your-project-default-rtdb.<region>.firebasedatabase.app
 EXPO_PUBLIC_FIREBASE_PROJECT_ID=your-app-id
 EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET=your-app-id.appspot.com
 EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID=1234567890
@@ -107,7 +141,20 @@ EXPO_PUBLIC_FIREBASE_APP_ID=1:1234567890:web:abcdef123456
 EXPO_PUBLIC_GEMINI_API_KEY=AIzaSy_YOUR_GEMINI_API_KEY
 ```
 
-> ⚠️ **Lưu ý bảo mật:** File `.env` chứa các khóa bí mật và đã được khai báo trong `.gitignore`. Không đẩy file `.env` chứa key thật lên các kho lưu trữ công khai!
+> ⚠️ **Lưu ý bảo mật:** File `.env` chứa cấu hình riêng và đã được khai báo trong `.gitignore`. Không đẩy file `.env` thật lên kho lưu trữ công khai!
+> Ứng dụng hiện dùng model `gemini-3.5-flash-lite`, phù hợp với project/key mới. Sau khi đổi khóa, khởi động lại Metro bằng `npx expo start -c`; nếu chạy APK đã build, cần build APK mới.
+> `EXPO_PUBLIC_*` được nhúng vào ứng dụng di động và có thể bị trích xuất. Chỉ dùng để thử nghiệm; bản production nên gọi Gemini qua backend giữ khóa trong secret store.
+
+Realtime Database Rules được cấu hình trong `database.rules.json`. Sau khi cài Firebase CLI và đăng nhập, triển khai Rules lên đúng project:
+
+```bash
+firebase login
+firebase deploy --only database --project your-firebase-project-id
+```
+
+Hoặc sao chép nội dung `database.rules.json` vào Firebase Console → Realtime Database → Rules rồi nhấn **Publish**. Dùng chính xác Database URL được hiển thị trong Firebase Console.
+Rules cũng cấp quyền đọc bảng `weeklyLeaderboard` cho người dùng đã đăng nhập và chỉ cho phép ghi vào mục có UID của chính họ. Cần deploy Rules sau khi cập nhật file để bảng xếp hạng hoạt động.
+XP tuần được reset theo ISO week khi ứng dụng đọc tiến độ hoặc ghi nhận XP; người dùng không hoạt động sẽ được reset ở lần mở ứng dụng tiếp theo. Muốn reset đúng thời điểm cho mọi tài khoản, kể cả khi không có ai mở ứng dụng, cần thêm scheduled Cloud Function.
 
 ---
 
@@ -132,6 +179,7 @@ LinguLearn2/
 ├── assets/                     # Tài nguyên hình ảnh, biểu tượng ứng dụng
 ├── src/
 │   ├── components/             # Các khối giao diện tái sử dụng
+│   │   ├── ui/                 # Design System: AppCard, AppButton, IconBadge...
 │   │   ├── common/             # Button, Card, Modal, Input...
 │   │   │   ├── Button.js       # Nút bấm tích hợp NativeWind
 │   │   │   └── Card.js         # Container bo góc, đổ bóng
@@ -140,21 +188,23 @@ LinguLearn2/
 │   ├── constants/              # Dữ liệu tĩnh, bảng cấp độ CEFR, chủ đề
 │   │   └── index.js
 │   ├── navigation/             # Hệ thống điều hướng
-│   │   ├── RootNavigator.js    # Stack điều hướng chính (Auth vs Main)
-│   │   └── BottomTabNavigator.js # Thanh TabBar 4 màn hình
+│   │   ├── AppNavigator.js     # Phân luồng xác thực và ứng dụng chính
+│   │   └── BottomTabNavigator.js # Home, Chat AI, Gia sư AI, Quiz, Profile
 │   ├── screens/                # Màn hình chức năng
-│   │   ├── auth/LoginScreen.js       # Đăng nhập & Đăng ký Firebase
-│   │   ├── home/HomeScreen.js        # Trang chủ & Lộ trình hôm nay
-│   │   ├── tutor/TutorScreen.js      # Giao tiếp gia sư AI & Sửa ngữ pháp
-│   │   ├── quiz/QuizScreen.js        # Làm bài tập trắc nghiệm thích ứng
-│   │   └── profile/ProfileScreen.js  # Cá nhân hóa & Lựa chọn cấp độ
+│   │   ├── ChatScreen.js       # Chat AI hỏi đáp Việt / Anh
+│   │   ├── TutorScreen.js      # Luyện hội thoại và phân tích cuối buổi
+│   │   ├── HomeScreen.js       # Trang chủ, lịch sử và lối tắt
+│   │   ├── QuizScreen.js       # Làm bài tập trắc nghiệm thích ứng
+│   │   └── ProfileScreen.js    # Hồ sơ và lựa chọn cấp độ
 │   ├── services/               # Tích hợp API và dịch vụ bên thứ ba
 │   │   ├── firebaseConfig.js   # Khởi tạo Auth & Realtime Database
-│   │   └── llmService.js       # Kết nối Google Gemini API
+│   │   ├── chatService.js      # Lịch sử Chat AI
+│   │   ├── tutorService.js     # Vòng đời phiên Gia sư AI
+│   │   └── llmService.js       # Prompt riêng cho Chat AI, Tutor và Quiz
 │   ├── store/                  # Quản lý Global State với Zustand
-│   │   ├── useAuthStore.js     # Trạng thái đăng nhập & thông tin người dùng
-│   │   ├── useTutorStore.js    # Lịch sử hội thoại & trạng thái phản hồi AI
-│   │   └── useQuizStore.js     # Tiến trình làm bài tập & tính điểm
+│   │   └── useAuthStore.js     # Trạng thái đăng nhập & thông tin người dùng
+│   ├── theme/
+│   │   └── tokens.js           # Màu, typography, spacing, radius, shadow
 │   └── utils/                  # Các hàm tiện ích dùng chung
 ├── .env.example                # File mẫu định nghĩa biến môi trường
 ├── App.js                      # Điểm khởi chạy của ứng dụng (Root Component)
