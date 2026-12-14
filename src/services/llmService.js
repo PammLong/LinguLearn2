@@ -38,6 +38,13 @@ const getGeminiHttpErrorMessage = (status, providerMessage = "") => {
   if (status === 429) {
     return "Gemini đã chạm hạn mức hoặc giới hạn tốc độ của project gắn với API key. Khóa mới có thể vẫn dùng cùng project/quota." + detail;
   }
+  if (
+    status === 503 ||
+    normalizedMessage.includes("high demand") ||
+    normalizedMessage.includes("overloaded")
+  ) {
+    return "Gemini đang quá tải (high demand). Vui lòng thử lại sau." + detail;
+  }
   if (status === 404) {
     return `Không tìm thấy model Gemini ${GEMINI_MODEL}. Kiểm tra model có được hỗ trợ cho project/API key này không.` + detail;
   }
@@ -50,6 +57,25 @@ const getGeminiHttpErrorMessage = (status, providerMessage = "") => {
   return `Gemini không thể xử lý yêu cầu (HTTP ${status}).${detail}`;
 };
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const isRetryableGeminiError = (status, message = "", error = null) => {
+  if (error?.name === "AbortError") return true;
+  if (status === 429 || status === 503 || status === 502 || status === 504) {
+    return true;
+  }
+  const text = String(message || error?.message || "").toLowerCase();
+  return (
+    text.includes("high demand") ||
+    text.includes("overloaded") ||
+    text.includes("unavailable") ||
+    text.includes("resource_exhausted") ||
+    text.includes("rate limit") ||
+    text.includes("timeout") ||
+    text.includes("timed out")
+  );
+};
+
 const requestGeminiJson = async (prompt, contents, temperature = 0.7) => {
   const apiKey = (process.env.EXPO_PUBLIC_GEMINI_API_KEY || "").trim();
   if (!apiKey || apiKey === "your_gemini_api_key_here") {
@@ -58,93 +84,125 @@ const requestGeminiJson = async (prompt, contents, temperature = 0.7) => {
     );
   }
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 30000);
-  try {
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": apiKey,
-        },
-        signal: controller.signal,
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: prompt }] },
-          contents,
-          generationConfig: {
-            responseMimeType: "application/json",
-            temperature,
+  const maxRetries = 2;
+  let lastError = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 30000);
+    try {
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
           },
-        }),
-      }
-    );
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      let providerMessage = "";
-      try {
-        providerMessage = JSON.parse(errorText)?.error?.message || "";
-      } catch {
-        providerMessage = "";
-      }
-      throw new Error(
-        getGeminiHttpErrorMessage(response.status, providerMessage)
+          signal: controller.signal,
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: prompt }] },
+            contents,
+            generationConfig: {
+              responseMimeType: "application/json",
+              temperature,
+            },
+          }),
+        }
       );
-    }
 
-    let data;
-    try {
-      data = await response.json();
-    } catch (error) {
-      console.error("Không thể đọc JSON phản hồi Gemini:", error);
-      throw new Error("Gemini trả về dữ liệu không đọc được. Vui lòng thử lại.");
-    }
-    const parts = data.candidates?.[0]?.content?.parts || [];
-    const textParts = parts.filter(
-      (part) => typeof part.text === "string" && !part.thought
-    );
-    const rawText = (textParts.length ? textParts : parts)
-      .filter((part) => typeof part.text === "string")
-      .map((part) => part.text)
-      .join("")
-      .trim();
-    if (!rawText) {
-      throw new Error("Gemini không trả về nội dung. Vui lòng thử lại.");
-    }
+      if (!response.ok) {
+        const errorText = await response.text();
+        let providerMessage = "";
+        try {
+          providerMessage = JSON.parse(errorText)?.error?.message || "";
+        } catch {
+          providerMessage = "";
+        }
+        const httpError = new Error(
+          getGeminiHttpErrorMessage(response.status, providerMessage)
+        );
+        if (
+          attempt < maxRetries &&
+          isRetryableGeminiError(response.status, providerMessage)
+        ) {
+          lastError = httpError;
+          await sleep(1000 * Math.pow(2, attempt));
+          continue;
+        }
+        throw httpError;
+      }
 
-    try {
-      const cleanedText = rawText
-        .replace(/```json/gi, "")
-        .replace(/```/g, "")
-        .trim();
+      let data;
       try {
-        return JSON.parse(cleanedText);
-      } catch (parseError) {
-        const firstBrace = cleanedText.indexOf("{");
-        const lastBrace = cleanedText.lastIndexOf("}");
-        if (firstBrace < 0 || lastBrace <= firstBrace) throw parseError;
-        return JSON.parse(cleanedText.slice(firstBrace, lastBrace + 1));
+        data = await response.json();
+      } catch (error) {
+        console.warn("Không thể đọc JSON phản hồi Gemini:", error);
+        throw new Error("Gemini trả về dữ liệu không đọc được. Vui lòng thử lại.");
+      }
+      const parts = data.candidates?.[0]?.content?.parts || [];
+      const textParts = parts.filter(
+        (part) => typeof part.text === "string" && !part.thought
+      );
+      const rawText = (textParts.length ? textParts : parts)
+        .filter((part) => typeof part.text === "string")
+        .map((part) => part.text)
+        .join("")
+        .trim();
+      if (!rawText) {
+        throw new Error("Gemini không trả về nội dung. Vui lòng thử lại.");
+      }
+
+      try {
+        const cleanedText = rawText
+          .replace(/```json/gi, "")
+          .replace(/```/g, "")
+          .trim();
+        try {
+          return JSON.parse(cleanedText);
+        } catch (parseError) {
+          const firstBrace = cleanedText.indexOf("{");
+          const lastBrace = cleanedText.lastIndexOf("}");
+          if (firstBrace < 0 || lastBrace <= firstBrace) throw parseError;
+          return JSON.parse(cleanedText.slice(firstBrace, lastBrace + 1));
+        }
+      } catch (error) {
+        console.warn("Gemini trả về JSON không hợp lệ:", error);
+        throw new Error("Phản hồi AI không đúng định dạng. Vui lòng thử lại.");
       }
     } catch (error) {
-      console.error("Gemini trả về JSON không hợp lệ:", error);
-      throw new Error("Phản hồi AI không đúng định dạng. Vui lòng thử lại.");
+      if (error.name === "AbortError") {
+        const timeoutError = new Error(
+          "AI mất quá nhiều thời gian phản hồi. Vui lòng thử lại."
+        );
+        if (attempt < maxRetries) {
+          lastError = timeoutError;
+          await sleep(1000 * Math.pow(2, attempt));
+          continue;
+        }
+        throw timeoutError;
+      }
+      if (
+        error.message?.includes("Network request failed") ||
+        error instanceof TypeError
+      ) {
+        throw new Error("Không có kết nối mạng. Kiểm tra internet rồi thử lại.");
+      }
+      if (
+        attempt < maxRetries &&
+        isRetryableGeminiError(null, error?.message, error)
+      ) {
+        lastError = error;
+        await sleep(1000 * Math.pow(2, attempt));
+        continue;
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeoutId);
     }
-  } catch (error) {
-    if (error.name === "AbortError") {
-      throw new Error("AI mất quá nhiều thời gian phản hồi. Vui lòng thử lại.");
-    }
-    if (
-      error.message?.includes("Network request failed") ||
-      error instanceof TypeError
-    ) {
-      throw new Error("Không có kết nối mạng. Kiểm tra internet rồi thử lại.");
-    }
-    throw error;
-  } finally {
-    clearTimeout(timeoutId);
   }
+
+  throw lastError || new Error("Dịch vụ Gemini đang bận. Vui lòng thử lại sau.");
 };
 
 const toGeminiContents = (messages) => {
