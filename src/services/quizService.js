@@ -2,11 +2,306 @@ import { database } from "./firebaseConfig";
 import { ref, push, set } from "firebase/database";
 import { calculateQuizXp, updateUserProgress } from "./progressService";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import {
-  generateExercises,
-  gradeQuizTranslations,
-} from "./llmService";
+import { gradeQuizTranslations } from "./llmService";
 import { recordLearnerMistakes } from "./learnerProfileService";
+
+const GEMINI_MODEL = "gemini-3.5-flash-lite";
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const extractBalancedJsonObjects = (text) => {
+  const objects = [];
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let start = -1;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "{") {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0 && start !== -1) {
+        try {
+          const obj = JSON.parse(text.slice(start, i + 1));
+          if (obj && typeof obj === "object" && (obj.prompt || obj.question)) {
+            objects.push(obj);
+          }
+        } catch {
+          // ignore malformed fragment
+        }
+        start = -1;
+      }
+    }
+  }
+  return objects;
+};
+
+const safeParseQuizJson = (rawText) => {
+  const cleaned = String(rawText || "")
+    .replace(/```json/gi, "")
+    .replace(/```/g, "")
+    .trim();
+
+  const tryParse = (candidate) => {
+    try {
+      return JSON.parse(candidate);
+    } catch {
+      return JSON.parse(candidate.replace(/,\s*([}\]])/g, "$1"));
+    }
+  };
+
+  let parsed = null;
+  try {
+    parsed = tryParse(cleaned);
+  } catch {
+    const firstObj = cleaned.indexOf("{");
+    const lastObj = cleaned.lastIndexOf("}");
+    const firstArr = cleaned.indexOf("[");
+    const lastArr = cleaned.lastIndexOf("]");
+
+    const candidates = [];
+    if (firstArr >= 0 && lastArr > firstArr) {
+      candidates.push(cleaned.slice(firstArr, lastArr + 1));
+    }
+    if (firstObj >= 0 && lastObj > firstObj) {
+      candidates.push(cleaned.slice(firstObj, lastObj + 1));
+    }
+
+    for (const candidate of candidates) {
+      try {
+        parsed = tryParse(candidate);
+        break;
+      } catch {
+        // try next candidate
+      }
+    }
+
+    if (!parsed) {
+      const recovered = extractBalancedJsonObjects(cleaned);
+      if (recovered.length > 0) {
+        return recovered;
+      }
+      const err = new Error("Phản hồi AI không đúng định dạng. Vui lòng thử lại.");
+      err.code = "INVALID_QUIZ_JSON";
+      throw err;
+    }
+  }
+
+  const questions = Array.isArray(parsed)
+    ? parsed
+    : parsed && Array.isArray(parsed.questions)
+      ? parsed.questions
+      : null;
+  if (!questions) {
+    const err = new Error("Phản hồi AI không đúng định dạng. Vui lòng thử lại.");
+    err.code = "INVALID_QUIZ_JSON";
+    throw err;
+  }
+  return questions;
+};
+
+const getQuizCefrGuidance = (level) => {
+  const map = {
+    A1: "Use simple everyday words and short one-clause sentences.",
+    A2: "Use practical everyday vocabulary and clear, short sentences (avoid complex nested clauses).",
+    B1: "Use natural everyday language and moderate sentence length.",
+    B2: "Use varied B2 vocabulary and natural structures, keeping question prompts and explanations concise.",
+    C1: "Use precise C1 language while keeping prompts and explanations concise.",
+  };
+  return map[level] || map.B1;
+};
+
+const requestQuizQuestions = async ({
+  targetLanguage = "English",
+  cefrLevel = "B1",
+  topic = "Grammar & Vocabulary",
+  mistakesContext = [],
+  numQuestions = 5,
+  questionMode = "mixed",
+  validationFeedback = "",
+}) => {
+  const apiKey = (process.env.EXPO_PUBLIC_GEMINI_API_KEY || "").trim();
+  if (!apiKey || apiKey === "your_gemini_api_key_here") {
+    throw new Error(
+      "Chưa cấu hình Gemini API key. Hãy thêm EXPO_PUBLIC_GEMINI_API_KEY vào file .env rồi khởi động lại Expo."
+    );
+  }
+
+  const weaknessContext = Array.isArray(mistakesContext)
+    ? mistakesContext
+        .map((item) => {
+          if (typeof item === "string") return item;
+          if (!item || typeof item !== "object") return "";
+          const label = `${item.type || "vocabulary"} (${item.count || 0} lần)`;
+          const example = item.original
+            ? `; ví dụ "${item.original}" -> "${item.correction || ""}"`
+            : "";
+          return `${label}${example}`;
+        })
+        .filter(Boolean)
+        .join("\n")
+    : "";
+
+  const modeInstruction =
+    questionMode === "mixed" || questionMode === "weakness_review"
+      ? "Trộn cả ba dạng: multiple_choice, fill_in_blank, translation_en_vi."
+      : `Tất cả câu hỏi phải thuộc dạng "${questionMode}".`;
+  const priorityInstruction =
+    questionMode === "weakness_review"
+      ? `Ưu tiên ôn các nhóm lỗi sau: ${weaknessContext || "điểm yếu đã ghi nhận"}.`
+      : weaknessContext
+        ? `Tập trung củng cố thêm các lỗi sau:\n${weaknessContext}`
+        : "";
+
+  const prompt = `
+Bạn là chuyên gia khảo thí LinguLearn. Tạo chính xác ${numQuestions} câu hỏi tiếng ${targetLanguage}.
+Trình độ CEFR: ${cefrLevel}. ${getQuizCefrGuidance(cefrLevel)}
+Chủ đề: ${topic}.
+${modeInstruction}
+${priorityInstruction}
+Quy tắc JSON gọn:
+- multiple_choice: prompt tiếng Anh ngắn gọn, đúng 4 options, correctAnswer trùng khít một option.
+- fill_in_blank: prompt bắt buộc chứa đúng chuỗi ___ tại chỗ trống, options là [].
+- translation_en_vi: câu tiếng Anh hoàn chỉnh để dịch sang tiếng Việt, correctAnswer là bản dịch tham khảo ngắn, options là [].
+- Mỗi câu có: id, type, prompt, hint (ngắn), options, correctAnswer, acceptedAnswers ([] cho trắc nghiệm/dịch), mistakeType (subject_verb_agreement|verb_tense|article_preposition|word_form_order|vocabulary|other), explanation (tiếng Việt, 1 câu ngắn gọn).
+${validationFeedback ? `Lưu ý sửa từ lần trước: ${validationFeedback}` : ""}
+Trả về DUY NHẤT JSON thuần (không markdown, không giải thích ngoài JSON) theo mẫu:
+{"questions":[{"id":"q1","type":"multiple_choice","prompt":"...","hint":"","options":["A","B","C","D"],"correctAnswer":"A","acceptedAnswers":[],"mistakeType":"vocabulary","explanation":"..."}]}
+`.trim();
+
+  const maxOutputTokens =
+    cefrLevel === "B2" || cefrLevel === "C1"
+      ? Math.max(4096, numQuestions * 650)
+      : Math.max(2560, numQuestions * 450);
+
+  const maxNetRetries = 2;
+  let lastError = null;
+
+  for (let attempt = 0; attempt <= maxNetRetries; attempt += 1) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 30000);
+    try {
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: prompt }] },
+            contents: [
+              {
+                role: "user",
+                parts: [{ text: `Tạo đề ${numQuestions} câu CEFR ${cefrLevel}.` }],
+              },
+            ],
+            generationConfig: {
+              responseMimeType: "application/json",
+              temperature: 0.35,
+              maxOutputTokens,
+            },
+          }),
+        }
+      );
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        let msg = "";
+        try {
+          msg = JSON.parse(errorText)?.error?.message || "";
+        } catch {
+          msg = "";
+        }
+        const retryable =
+          response.status === 429 ||
+          response.status === 503 ||
+          response.status >= 500 ||
+          /high demand|overloaded|unavailable|rate limit|resource_exhausted/i.test(msg);
+        const httpErr = new Error(
+          response.status === 429
+            ? "Gemini đang chạm giới hạn tốc độ. Vui lòng thử lại sau."
+            : response.status === 503 || /high demand|overloaded/i.test(msg)
+              ? "Gemini đang quá tải (high demand). Vui lòng thử lại sau."
+              : `Gemini không thể xử lý yêu cầu (HTTP ${response.status}).`
+        );
+        if (attempt < maxNetRetries && retryable) {
+          lastError = httpErr;
+          await sleep(1000 * Math.pow(2, attempt));
+          continue;
+        }
+        throw httpErr;
+      }
+
+      const data = await response.json();
+      const parts = data.candidates?.[0]?.content?.parts || [];
+      const textParts = parts.filter(
+        (part) => typeof part.text === "string" && !part.thought
+      );
+      const rawText = (textParts.length ? textParts : parts)
+        .filter((part) => typeof part.text === "string")
+        .map((part) => part.text)
+        .join("")
+        .trim();
+      if (!rawText) {
+        const emptyErr = new Error("Gemini không trả về nội dung. Vui lòng thử lại.");
+        emptyErr.code = "INVALID_QUIZ_JSON";
+        throw emptyErr;
+      }
+
+      const questions = safeParseQuizJson(rawText);
+      if (questions.length < numQuestions) {
+        const countErr = new Error(
+          `AI không tạo đủ ${numQuestions} câu hỏi. Vui lòng thử tạo đề lại.`
+        );
+        countErr.code = "INVALID_QUIZ_JSON";
+        throw countErr;
+      }
+      return questions.slice(0, numQuestions);
+    } catch (error) {
+      if (error.name === "AbortError") {
+        const timeoutErr = new Error(
+          "AI mất quá nhiều thời gian phản hồi. Vui lòng thử lại."
+        );
+        if (attempt < maxNetRetries) {
+          lastError = timeoutErr;
+          await sleep(1000 * Math.pow(2, attempt));
+          continue;
+        }
+        throw timeoutErr;
+      }
+      if (
+        error.message?.includes("Network request failed") ||
+        error instanceof TypeError
+      ) {
+        throw new Error("Không có kết nối mạng. Kiểm tra internet rồi thử lại.");
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  throw lastError || new Error("Không thể tạo bộ câu hỏi lúc này.");
+};
 
 const normalizeText = (value) =>
   String(value || "")
@@ -39,7 +334,17 @@ const normalizeQuestion = (question, index) => {
   if (!question || typeof question !== "object" || Array.isArray(question)) {
     throw new Error(`Câu hỏi ${index + 1} không đúng định dạng.`);
   }
-  const type = question.type || "multiple_choice";
+  const rawType = String(question.type || "multiple_choice")
+    .trim()
+    .toLowerCase();
+  const type =
+    rawType === "mcq" || rawType === "choice"
+      ? "multiple_choice"
+      : rawType === "fill_blank" || rawType === "fill"
+        ? "fill_in_blank"
+        : rawType === "translation"
+          ? "translation_en_vi"
+          : rawType;
   if (
     !["multiple_choice", "fill_in_blank", "translation_en_vi"].includes(type)
   ) {
@@ -48,21 +353,24 @@ const normalizeQuestion = (question, index) => {
 
   let prompt = String(question.prompt || question.question || "").trim();
   const options = Array.isArray(question.options)
-    ? question.options.filter((option) => typeof option === "string")
+    ? question.options
+        .filter((option) => typeof option === "string" || typeof option === "number")
+        .map((option) => String(option).trim())
+        .filter(Boolean)
     : [];
   const oldCorrectIndex =
     Number.isInteger(question.correctIndex) && question.correctIndex >= 0
       ? question.correctIndex
       : question.correctAnswerIndex;
-  const correctAnswer = String(
+  let correctAnswer = String(
     question.correctAnswer ||
       (Number.isInteger(oldCorrectIndex) ? options[oldCorrectIndex] : "") ||
       ""
   ).trim();
   const acceptedAnswers = Array.isArray(question.acceptedAnswers)
-    ? question.acceptedAnswers.filter(
-        (answer) => typeof answer === "string" && answer.trim()
-      )
+    ? question.acceptedAnswers
+        .filter((answer) => typeof answer === "string" && answer.trim())
+        .map((answer) => answer.trim())
     : [];
   const mistakeType = [
     "subject_verb_agreement",
@@ -85,12 +393,17 @@ const normalizeQuestion = (question, index) => {
     if (options.length !== 4) {
       throw new Error(`Câu trắc nghiệm ${index + 1} phải có đúng 4 lựa chọn.`);
     }
+    const letterIdx = ["A", "B", "C", "D"].indexOf(correctAnswer.toUpperCase());
+    if (letterIdx >= 0 && options[letterIdx]) {
+      correctAnswer = options[letterIdx];
+    }
     const correctOption = options.find(
       (option) => normalizeText(option) === normalizeText(correctAnswer)
     );
     if (!correctOption) {
       throw new Error(`Đáp án chuẩn câu ${index + 1} không nằm trong lựa chọn.`);
     }
+    correctAnswer = correctOption;
   }
   if (type === "fill_in_blank") {
     if (!/_{3,}/.test(prompt)) {
@@ -137,45 +450,52 @@ export const generateAdaptiveQuiz = async (
       numQuestions,
       questionMode,
     };
-    let questionsArray = await generateExercises(generationOptions);
-    let normalizedQuestions;
-    try {
-      normalizedQuestions = questionsArray.map(normalizeQuestion);
-    } catch (error) {
-      if (error.code !== "MISSING_FILL_IN_BLANK_MARKER") throw error;
 
-      questionsArray = await generateExercises({
-        ...generationOptions,
-        validationFeedback:
-          "Ở lần trước, ít nhất một câu fill_in_blank bị thiếu chuỗi ___ trong prompt. Hãy đảm bảo mọi câu dạng này có đúng chuỗi ___ hiển thị trực tiếp trong prompt, không viết đáp án vào chỗ trống.",
-      });
-      try {
-        normalizedQuestions = questionsArray.map(normalizeQuestion);
-      } catch (retryError) {
-        if (retryError.code !== "MISSING_FILL_IN_BLANK_MARKER") {
-          throw retryError;
-        }
+    const buildValidatedQuestions = async (opts) => {
+      const questionsArray = await requestQuizQuestions(opts);
+      const normalized = questionsArray.map(normalizeQuestion);
+      if (
+        !["mixed", "weakness_review"].includes(questionMode) &&
+        normalized.some((question) => question.type !== questionMode)
+      ) {
+        throw new Error("Đề AI trả về không đúng dạng đã chọn. Vui lòng tạo lại.");
+      }
+      if (
+        ["mixed", "weakness_review"].includes(questionMode) &&
+        numQuestions >= 3 &&
+        !["multiple_choice", "fill_in_blank", "translation_en_vi"].every(
+          (type) => normalized.some((question) => question.type === type)
+        )
+      ) {
         throw new Error(
-          "AI chưa tạo được câu điền từ đúng định dạng sau khi thử lại. Vui lòng tạo đề mới."
+          "Đề hỗn hợp cần có đủ trắc nghiệm, điền từ và dịch nghĩa. Vui lòng tạo lại."
         );
       }
-    }
-    if (
-      !["mixed", "weakness_review"].includes(questionMode) &&
-      normalizedQuestions.some((question) => question.type !== questionMode)
-    ) {
-      throw new Error("Đề AI trả về không đúng dạng đã chọn. Vui lòng tạo lại.");
-    }
-    if (
-      ["mixed", "weakness_review"].includes(questionMode) &&
-      numQuestions >= 3 &&
-      !["multiple_choice", "fill_in_blank", "translation_en_vi"].every(
-        (type) => normalizedQuestions.some((question) => question.type === type)
-      )
-    ) {
-      throw new Error(
-        "Đề hỗn hợp cần có đủ trắc nghiệm, điền từ và dịch nghĩa. Vui lòng tạo lại."
-      );
+      return normalized;
+    };
+
+    let normalizedQuestions;
+    try {
+      normalizedQuestions = await buildValidatedQuestions(generationOptions);
+    } catch (firstError) {
+      const canRetryParse =
+        firstError?.code === "INVALID_QUIZ_JSON" ||
+        firstError?.code === "MISSING_FILL_IN_BLANK_MARKER" ||
+        /định dạng|không đúng dạng|đủ trắc nghiệm|lựa chọn|chỗ trống|đáp án chuẩn/i.test(
+          firstError?.message || ""
+        );
+      if (!canRetryParse) {
+        throw firstError;
+      }
+
+      const retryFeedback =
+        firstError.code === "MISSING_FILL_IN_BLANK_MARKER"
+          ? "Mọi câu fill_in_blank bắt buộc chứa chuỗi ___ trong prompt."
+          : "Hãy trả về DUY NHẤT JSON hợp lệ, ngắn gọn theo đúng schema, đủ số câu và đúng dạng yêu cầu.";
+      normalizedQuestions = await buildValidatedQuestions({
+        ...generationOptions,
+        validationFeedback: retryFeedback,
+      });
     }
 
     return normalizedQuestions.map((question, index) => ({
@@ -185,7 +505,7 @@ export const generateAdaptiveQuiz = async (
       level,
     }));
   } catch (error) {
-    console.error("Lỗi trong generateAdaptiveQuiz:", error);
+    console.warn("Lỗi trong generateAdaptiveQuiz:", error?.message || error);
     throw error;
   }
 };

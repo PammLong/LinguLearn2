@@ -105,6 +105,7 @@ export const QuizScreen = () => {
   const [answers, setAnswers] = useState({});
   const [gradedAnswers, setGradedAnswers] = useState([]);
   const [currentGrade, setCurrentGrade] = useState(null);
+  const [showHint, setShowHint] = useState(false);
   const [gradingCurrent, setGradingCurrent] = useState(false);
   const [gradingError, setGradingError] = useState("");
   const [setupError, setSetupError] = useState("");
@@ -203,6 +204,7 @@ export const QuizScreen = () => {
       setAnswers({});
       setGradedAnswers([]);
       setCurrentGrade(null);
+      setShowHint(false);
       setGradingError("");
       setSetupError("");
       setScore(0);
@@ -211,7 +213,7 @@ export const QuizScreen = () => {
       gradingRef.current = false;
       setQuizState("in_progress");
     } catch (error) {
-      console.error("Lỗi khi tạo quiz:", error);
+      console.warn("Lỗi khi tạo quiz:", error?.message || error);
       setSetupError(
         error.message || "Vui lòng kiểm tra kết nối mạng và thử lại."
       );
@@ -281,8 +283,13 @@ export const QuizScreen = () => {
     setGradingError("");
     const question = questions[currentIndex];
     try {
+      const localMatch = isObjectiveAnswerCorrect(question, answer);
+      const needsAiGrading =
+        (question.type === "translation_en_vi" || question.type === "essay") &&
+        !localMatch;
+
       let aiGrade = null;
-      if (question.type === "translation_en_vi") {
+      if (needsAiGrading) {
         aiGrade = await gradeTranslations(
           {
             id: String(currentIndex),
@@ -294,9 +301,7 @@ export const QuizScreen = () => {
         );
       }
 
-      const isCorrect = aiGrade
-        ? aiGrade.isCorrect
-        : isObjectiveAnswerCorrect(question, answer);
+      const isCorrect = aiGrade ? aiGrade.isCorrect : localMatch;
       const result = {
         id: question.id,
         questionId: question.id,
@@ -309,7 +314,9 @@ export const QuizScreen = () => {
         correctAnswer: question.correctAnswer,
         acceptedAnswers: question.acceptedAnswers || [],
         mistakeType: question.mistakeType || "other",
-        referenceAnswer: aiGrade?.referenceAnswer || "",
+        referenceAnswer:
+          aiGrade?.referenceAnswer ||
+          (question.type === "translation_en_vi" ? question.correctAnswer || "" : ""),
         feedback: aiGrade?.feedback || question.explanation,
         explanation: question.explanation || "",
       };
@@ -330,9 +337,10 @@ export const QuizScreen = () => {
         );
       }
     } catch (error) {
-      console.error("Không thể chấm câu trả lời:", error);
+      console.warn("Không thể chấm câu trả lời:", error?.message || error);
       setGradingError(
-        error.message || "Chưa thể chấm câu này. Vui lòng thử lại."
+        error?.message ||
+          "AI đang bận hoặc phản hồi chậm. Bạn có thể thử lại hoặc tiếp tục câu sau."
       );
     } finally {
       gradingRef.current = false;
@@ -340,11 +348,51 @@ export const QuizScreen = () => {
     }
   };
 
+  const handleContinueAfterGradingError = async () => {
+    const question = questions[currentIndex];
+    const answer = String(currentAnswer || "").trim();
+    const fallbackResult = {
+      id: question.id,
+      questionId: question.id,
+      type: question.type,
+      prompt: question.prompt,
+      hint: question.hint || "",
+      userAnswer: answer,
+      isCorrect: false,
+      score: 0,
+      correctAnswer: question.correctAnswer,
+      acceptedAnswers: question.acceptedAnswers || [],
+      mistakeType: question.mistakeType || "other",
+      referenceAnswer: question.correctAnswer || "",
+      feedback: "Chưa thể chấm câu này do AI đang bận.",
+      explanation: question.explanation || "",
+    };
+    const finalAnswers = { ...answers, [currentIndex]: answer };
+    const finalResults = questions.map(
+      (_, index) =>
+        (index === currentIndex ? fallbackResult : gradedAnswers[index]) || null
+    );
+    setAnswers(finalAnswers);
+    setGradedAnswers(finalResults);
+    setGradingError("");
+
+    if (currentIndex >= questions.length - 1) {
+      await completeQuiz(finalAnswers, finalResults.filter(Boolean));
+      return;
+    }
+
+    setCurrentIndex((index) => index + 1);
+    setCurrentAnswer("");
+    setCurrentGrade(null);
+    setShowHint(false);
+  };
+
   const handleNextQuestion = () => {
     if (!currentGrade || currentIndex >= questions.length - 1) return;
     setCurrentIndex((index) => index + 1);
     setCurrentAnswer("");
     setCurrentGrade(null);
+    setShowHint(false);
     setGradingError("");
   };
 
@@ -355,6 +403,7 @@ export const QuizScreen = () => {
     setAnswers({});
     setGradedAnswers([]);
     setCurrentGrade(null);
+    setShowHint(false);
     setGradingError("");
     setSetupError("");
     setScore(0);
@@ -814,9 +863,27 @@ export const QuizScreen = () => {
             {currentQuestion.prompt}
           </Text>
           {currentQuestion.hint ? (
-            <Text className="text-xs text-slate-500 mt-3">
-              Gợi ý: {currentQuestion.hint}
-            </Text>
+            <View className="mt-3">
+              <TouchableOpacity
+                activeOpacity={0.7}
+                onPress={() => setShowHint((prev) => !prev)}
+                className="self-start flex-row items-center rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1"
+              >
+                <Ionicons
+                  name={showHint ? "eye-off-outline" : "bulb-outline"}
+                  size={13}
+                  color={colors.primary}
+                />
+                <Text className="ml-1 text-xs font-semibold text-blue-600">
+                  {showHint ? "Ẩn gợi ý" : "Xem gợi ý"}
+                </Text>
+              </TouchableOpacity>
+              {showHint ? (
+                <Text className="text-xs text-slate-500 mt-2">
+                  Gợi ý: {currentQuestion.hint}
+                </Text>
+              ) : null}
+            </View>
           ) : null}
         </AppCard>
 
@@ -911,8 +978,34 @@ export const QuizScreen = () => {
         )}
 
         {gradingError ? (
-          <View className="mb-4 rounded-xl border border-red-200 bg-red-50 p-3">
-            <Text className="text-xs leading-5 text-red-700">{gradingError}</Text>
+          <View className="mb-4 rounded-2xl border border-amber-200 bg-amber-50 p-3.5">
+            <Text className="text-xs leading-5 text-amber-900">
+              {gradingError}
+            </Text>
+            <View className="mt-3 flex-row gap-2">
+              <TouchableOpacity
+                activeOpacity={0.8}
+                disabled={gradingCurrent}
+                onPress={() => gradeCurrentAnswer()}
+                className="flex-1 rounded-xl border border-amber-300 bg-white py-2.5 items-center justify-center"
+              >
+                <Text className="text-xs font-bold text-amber-900">
+                  Thử chấm lại
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                activeOpacity={0.8}
+                disabled={gradingCurrent}
+                onPress={handleContinueAfterGradingError}
+                className="flex-1 rounded-xl bg-amber-600 py-2.5 items-center justify-center"
+              >
+                <Text className="text-xs font-bold text-white">
+                  {currentIndex === questions.length - 1
+                    ? "Hoàn thành bài"
+                    : "Tiếp tục câu sau"}
+                </Text>
+              </TouchableOpacity>
+            </View>
           </View>
         ) : null}
         {gradingCurrent ? (
