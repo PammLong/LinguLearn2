@@ -17,6 +17,51 @@ const CEFR_XP_MULTIPLIERS = {
   C1: 2.2,
 };
 
+export const AVATAR_OPTIONS = [
+  { id: "initial", label: "Chữ cái đầu", icon: null, unlockLabel: "Mặc định" },
+  { id: "sparkles", label: "Tia sáng", icon: "sparkles-outline", unlockLabel: "Mặc định" },
+  { id: "book", label: "Sách học", icon: "book-outline", unlockType: "level", minLevel: 2, unlockLabel: "Đạt Level 2" },
+  { id: "rocket", label: "Tên lửa", icon: "rocket-outline", unlockType: "level", minLevel: 4, unlockLabel: "Đạt Level 4" },
+  { id: "flame", label: "Ngọn lửa", icon: "flame-outline", unlockType: "streak", minStreak: 7, unlockLabel: "Chuỗi 7 ngày" },
+  { id: "trophy", label: "Nhà vô địch", icon: "trophy-outline", unlockType: "weeklyRank1", unlockLabel: "Hạng 1 tuần" },
+];
+
+export const FRAME_OPTIONS = [
+  { id: "default", label: "Cơ bản", borderColor: "#C7D2FE", bgColor: "#EEF2FF", badgeIcon: null, badgeColor: "#4F46E5", unlockLabel: "Mặc định" },
+  { id: "indigo", label: "Chàm", borderColor: "#4F46E5", bgColor: "#EEF2FF", badgeIcon: "star", badgeColor: "#4F46E5", unlockType: "level", minLevel: 2, unlockLabel: "Đạt Level 2" },
+  { id: "emerald", label: "Ngọc", borderColor: "#0D9488", bgColor: "#F0FDFA", badgeIcon: "ribbon", badgeColor: "#0D9488", unlockType: "level", minLevel: 4, unlockLabel: "Đạt Level 4" },
+  { id: "amber", label: "Lửa vàng", borderColor: "#F59E0B", bgColor: "#FFFBEB", badgeIcon: "flame", badgeColor: "#D97706", unlockType: "streak", minStreak: 7, unlockLabel: "Chuỗi 7 ngày" },
+  { id: "champion", label: "Vương miện", borderColor: "#D97706", bgColor: "#FEF3C7", badgeIcon: "trophy", badgeColor: "#B45309", unlockType: "weeklyRank1", unlockLabel: "Hạng 1 tuần" },
+];
+
+export const isCustomizationUnlocked = (item, stats = {}) => {
+  if (!item?.unlockType) return true;
+  if (item.unlockType === "level") {
+    return Number(stats.accountLevel || 1) >= (item.minLevel || 1);
+  }
+  if (item.unlockType === "streak") {
+    return Number(stats.streakDays || 0) >= (item.minStreak || 1);
+  }
+  if (item.unlockType === "weeklyRank1") {
+    return Boolean(stats.achievements?.weeklyRank1);
+  }
+  return false;
+};
+
+export const recordWeeklyRank1Achievement = async (uid) => {
+  if (!uid || uid === "guest_user") return false;
+  const achievementRef = ref(
+    database,
+    `userProgress/${uid}/achievements/weeklyRank1`
+  );
+  const snapshot = await get(achievementRef);
+  if (snapshot.val() === true) return true;
+  await update(ref(database), {
+    [`userProgress/${uid}/achievements/weeklyRank1`]: true,
+  });
+  return true;
+};
+
 export const getCurrentISOWeekKey = (date = new Date()) => {
   const isoDate = new Date(
     Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())
@@ -176,6 +221,8 @@ export const updateUserProgress = async (uid, earnedXp = 0, options = {}) => {
       weeklyXp: Number(progress.weeklyXp) || 0,
       accountLevel: Number(progress.accountLevel) || 1,
       cefrLevel: leaderboardCefr,
+      avatarId: userProfile.avatarId || "initial",
+      frameId: userProfile.frameId || "default",
       updatedAt: Date.now(),
     };
 
@@ -291,6 +338,7 @@ export const subscribeToLearningStats = (uid, callback, onError) => {
     xpForNextLevel: 100,
     streakDays: 0,
     completedCount: 0,
+    achievements: {},
   };
 
   if (!uid) {
@@ -336,6 +384,7 @@ export const subscribeToLearningStats = (uid, callback, onError) => {
       xpForNextLevel: levelProgress.xpForNextLevel,
       streakDays: progress.streakDays,
       completedCount: completedQuizCount + completedTutorCount,
+      achievements: progress.achievements || {},
     });
   };
 
@@ -347,6 +396,10 @@ export const subscribeToLearningStats = (uid, callback, onError) => {
       progress = {
         totalXp: Math.max(0, Number(value.totalXp ?? value.totalScore) || 0),
         streakDays: Number(value.streakDays) || 0,
+        achievements:
+          value.achievements && typeof value.achievements === "object"
+            ? value.achievements
+            : {},
       };
       emitStats("progress");
       if (value.weeklyXpWeekKey !== currentWeekKey) {
@@ -420,6 +473,8 @@ export const subscribeToWeeklyLeaderboard = (weekKey, callback, onError) => {
           weeklyXp: Math.max(0, Number(entry?.weeklyXp) || 0),
           accountLevel: Math.max(1, Number(entry?.accountLevel) || 1),
           cefrLevel: entry?.cefrLevel || "A1",
+          avatarId: entry?.avatarId || "initial",
+          frameId: entry?.frameId || "default",
           updatedAt: Number(entry?.updatedAt) || 0,
         }))
         .sort(
@@ -428,6 +483,20 @@ export const subscribeToWeeklyLeaderboard = (weekKey, callback, onError) => {
             first.displayName.localeCompare(second.displayName)
         )
         .slice(0, 3);
+      const currentUid = auth.currentUser?.uid;
+      if (
+        currentUid &&
+        topEntries[0]?.uid === currentUid &&
+        topEntries[0]?.weeklyXp > 0
+      ) {
+        recordWeeklyRank1Achievement(currentUid).catch((error) => {
+          if (typeof onError === "function") {
+            onError(error);
+          } else {
+            console.warn("Không thể lưu thành tích hạng nhất tuần:", error);
+          }
+        });
+      }
       callback(topEntries);
     },
     onError

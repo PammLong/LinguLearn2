@@ -6,6 +6,7 @@ import {
 } from "firebase/auth";
 import { ref, set, get, update } from "firebase/database";
 import { auth, database } from "./firebaseConfig";
+import { getCurrentISOWeekKey } from "./progressService";
 
 /**
  * Chuyển đổi mã lỗi Firebase Auth và Real-time Database thành thông báo tiếng Việt
@@ -66,6 +67,8 @@ export const registerUser = async (email, password, displayName = "") => {
       email: user.email,
       targetLanguage: "English",
       currentLevel: "A1",
+      avatarId: "initial",
+      frameId: "default",
       createdAt: new Date().toISOString(),
     };
 
@@ -142,6 +145,8 @@ export const loginUser = async (email, password) => {
       displayName: profileData?.displayName || user.displayName || "Học viên LinguLearn",
       targetLanguage: profileData?.targetLanguage || "English",
       currentLevel: savedCefrLevel || "A1",
+      avatarId: profileData?.avatarId || "initial",
+      frameId: profileData?.frameId || "default",
     };
 
     // Trả về cả dạng phẳng (user.email) và nested (user.user.email)
@@ -194,4 +199,32 @@ export const updateLearnerDisplayName = async (uid, displayName) => {
   }
 
   return { displayName: normalizedName, authProfileSynced };
+};
+
+export const updateLearnerAvatar = async (uid, { avatarId, frameId }) => {
+  if (!uid) throw new Error("Không tìm thấy tài khoản cần cập nhật.");
+  const nextAvatarId = String(avatarId || "initial");
+  const nextFrameId = String(frameId || "default");
+
+  if (uid !== "guest_user") {
+    const updates = {
+      [`users/${uid}/avatarId`]: nextAvatarId,
+      [`users/${uid}/frameId`]: nextFrameId,
+    };
+    const weekKey = getCurrentISOWeekKey();
+    try {
+      const lbSnap = await get(
+        ref(database, `weeklyLeaderboard/${weekKey}/${uid}`)
+      );
+      if (lbSnap.exists()) {
+        updates[`weeklyLeaderboard/${weekKey}/${uid}/avatarId`] = nextAvatarId;
+        updates[`weeklyLeaderboard/${weekKey}/${uid}/frameId`] = nextFrameId;
+      }
+    } catch (error) {
+      console.warn("Không thể kiểm tra leaderboard khi cập nhật avatar:", error);
+    }
+    await update(ref(database), updates);
+  }
+
+  return { avatarId: nextAvatarId, frameId: nextFrameId };
 };

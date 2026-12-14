@@ -11,7 +11,8 @@ import {
 import { useNavigation, useFocusEffect } from "@react-navigation/native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { signOut } from "firebase/auth";
-import { auth } from "../services/firebaseConfig";
+import { onValue, ref } from "firebase/database";
+import { auth, database } from "../services/firebaseConfig";
 import { useAuthStore } from "../store/useAuthStore";
 import {
   getCurrentISOWeekKey,
@@ -33,7 +34,18 @@ import {
   SectionHeader,
   StatusBadge,
 } from "../components/ui";
+import { AvatarWithFrame } from "../components/ui/AvatarWithFrame";
 import { colors, spacing } from "../theme/tokens";
+
+const getMistakeSeverity = (count) => {
+  if (count >= 5) {
+    return { label: "Cần ưu tiên", color: colors.danger, bg: "#FEF2F2" };
+  }
+  if (count >= 3) {
+    return { label: "Cần chú ý", color: colors.warning, bg: colors.streakLight };
+  }
+  return { label: "Đang cải thiện", color: colors.accent, bg: colors.accentLight };
+};
 
 export const HomeScreen = () => {
   const navigation = useNavigation();
@@ -76,6 +88,26 @@ export const HomeScreen = () => {
     counts: {},
     examples: {},
   });
+  const [avatarId, setAvatarId] = useState(storeUser?.avatarId || "initial");
+  const [frameId, setFrameId] = useState(storeUser?.frameId || "default");
+
+  useEffect(() => {
+    if (storeUser?.avatarId) setAvatarId(storeUser.avatarId);
+    if (storeUser?.frameId) setFrameId(storeUser.frameId);
+  }, [storeUser?.avatarId, storeUser?.frameId]);
+
+  useEffect(() => {
+    if (!uid || uid === "guest_user") return undefined;
+    return onValue(
+      ref(database, `users/${uid}`),
+      (snapshot) => {
+        const data = snapshot.val() || {};
+        if (data.avatarId) setAvatarId(data.avatarId);
+        if (data.frameId) setFrameId(data.frameId);
+      },
+      (error) => console.warn("Không thể tải avatar trên trang chủ:", error)
+    );
+  }, [uid]);
 
   useEffect(() => {
     const intervalId = setInterval(() => {
@@ -192,6 +224,41 @@ export const HomeScreen = () => {
       Platform.OS === "android" ? (StatusBar.currentHeight || 28) : 20
     ) + 14;
 
+  const mistakeEntries = Object.entries(MISTAKE_TYPE_LABELS)
+    .filter(([type]) => type !== "other")
+    .map(([type]) => [type, Number(mistakeProfile.counts?.[type]) || 0])
+    .filter(([, count]) => count > 0)
+    .sort((first, second) => Number(second[1]) - Number(first[1]))
+    .concat(
+      Number(mistakeProfile.counts?.other) > 0
+        ? [["other", Number(mistakeProfile.counts.other)]]
+        : []
+    );
+  const maxMistakeCount = Math.max(
+    1,
+    ...mistakeEntries.map(([, count]) => Number(count))
+  );
+
+  const handleReviewWeakness = (type, count) => {
+    const examples = Array.isArray(mistakeProfile.examples?.[type])
+      ? mistakeProfile.examples[type].slice(0, 3)
+      : [];
+    const mistakesContext = (examples.length ? examples : [{}]).map((example) => ({
+      ...example,
+      type,
+      count,
+    }));
+    navigation.navigate("Quiz", {
+      topic: type === "vocabulary" ? "Từ vựng" : "Ngữ pháp",
+      level: currentLevel,
+      questionMode: "weakness_review",
+      weaknessType: type,
+      mistakesContext,
+      autoStart: true,
+      retryAt: Date.now(),
+    });
+  };
+
   return (
     <View className="flex-1 bg-slate-50">
       <ScrollView
@@ -205,7 +272,12 @@ export const HomeScreen = () => {
       >
         <AppCard style={{ marginBottom: spacing.lg }}>
           <View className="flex-row items-center">
-            <IconBadge icon="school-outline" tone="primary" size={50} iconSize={25} />
+            <AvatarWithFrame
+              avatarId={avatarId}
+              frameId={frameId}
+              displayName={displayName}
+              size={52}
+            />
             <View className="ml-3 flex-1">
               <Text className="text-xs font-semibold uppercase tracking-wide text-slate-400">
                 Chào mừng trở lại
@@ -315,26 +387,33 @@ export const HomeScreen = () => {
                 >
                   <View
                     style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: 12,
+                      width: 30,
+                      height: 30,
+                      borderRadius: 10,
                       alignItems: "center",
                       justifyContent: "center",
                       backgroundColor:
                         index === 0
                           ? colors.streakLight
                           : colors.surfaceAlt,
-                      marginRight: spacing.md,
+                      marginRight: spacing.sm,
                     }}
                   >
                     {index === 0 ? (
-                      <Ionicons name="trophy" size={17} color={rankColor} />
+                      <Ionicons name="trophy" size={16} color={rankColor} />
                     ) : (
                       <Text style={{ color: rankColor, fontWeight: "800" }}>
                         {index + 1}
                       </Text>
                     )}
                   </View>
+                  <AvatarWithFrame
+                    avatarId={entry.avatarId}
+                    frameId={entry.frameId}
+                    displayName={entry.displayName}
+                    size={36}
+                    style={{ marginRight: spacing.md }}
+                  />
                   <View style={{ flex: 1 }}>
                     <Text
                       numberOfLines={1}
@@ -356,27 +435,96 @@ export const HomeScreen = () => {
           )}
         </AppCard>
 
-        {Object.keys(mistakeProfile.counts || {}).some(
-          (type) => Number(mistakeProfile.counts[type]) > 0
-        ) ? (
-          <AppCard style={{ marginBottom: spacing.lg, backgroundColor: "#FFFBEB" }}>
-            <View className="flex-row items-center">
+        {mistakeEntries.length ? (
+          <AppCard style={{ marginBottom: spacing.lg }}>
+            <View className="flex-row items-center mb-2">
               <IconBadge icon="locate-outline" tone="streak" size={34} iconSize={18} />
-              <Text className="ml-2 text-sm font-bold text-amber-900">
-                Điểm cần ôn tập
-              </Text>
+              <View className="ml-2.5 flex-1">
+                <Text className="text-base font-bold text-slate-800">
+                  Điểm cần ôn tập
+                </Text>
+                <Text className="text-xs text-slate-500">
+                  Chọn nhóm lỗi để luyện tập ngay với bài kiểm tra thích ứng.
+                </Text>
+              </View>
             </View>
-            <Text className="mt-2 text-xs leading-5 text-amber-900">
-              {Object.entries(mistakeProfile.counts || {})
-                .filter(([, count]) => Number(count) > 0)
-                .sort((first, second) => Number(second[1]) - Number(first[1]))
-                .slice(0, 2)
-                .map(
-                  ([type, count]) =>
-                    `${MISTAKE_TYPE_LABELS[type] || type} (${count})`
-                )
-                .join(" • ")}
-            </Text>
+            {mistakeEntries.map(([type, count]) => {
+              const progressWidth = `${Math.max(
+                8,
+                (Number(count) / maxMistakeCount) * 100
+              )}%`;
+              const severity = getMistakeSeverity(Number(count));
+              return (
+                <View
+                  key={type}
+                  style={{
+                    borderTopWidth: 1,
+                    borderTopColor: colors.border,
+                    paddingVertical: spacing.sm,
+                  }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center" }}>
+                    <View style={{ flex: 1, marginRight: spacing.sm }}>
+                      <Text className="text-sm font-semibold text-slate-700">
+                        {MISTAKE_TYPE_LABELS[type] || type}
+                      </Text>
+                      <View style={{ flexDirection: "row", alignItems: "center", marginTop: 3 }}>
+                        <View
+                          style={{
+                            paddingHorizontal: 7,
+                            paddingVertical: 2,
+                            borderRadius: 999,
+                            backgroundColor: severity.bg,
+                          }}
+                        >
+                          <Text style={{ color: severity.color, fontSize: 10, fontWeight: "700" }}>
+                            {severity.label}
+                          </Text>
+                        </View>
+                        <Text className="ml-2 text-xs font-bold text-slate-500">
+                          {count} lần
+                        </Text>
+                      </View>
+                    </View>
+                    <TouchableOpacity
+                      accessibilityRole="button"
+                      onPress={() => handleReviewWeakness(type, count)}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        paddingVertical: 6,
+                        paddingHorizontal: 10,
+                        borderRadius: 10,
+                        backgroundColor: colors.primaryLight,
+                      }}
+                    >
+                      <Ionicons name="refresh-outline" size={13} color={colors.primary} />
+                      <Text style={{ color: colors.primary, fontSize: 11, fontWeight: "700", marginLeft: 3 }}>
+                        Ôn tập
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                  <View
+                    style={{
+                      height: 5,
+                      overflow: "hidden",
+                      backgroundColor: colors.surfaceAlt,
+                      borderRadius: 999,
+                      marginTop: spacing.sm,
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: progressWidth,
+                        height: "100%",
+                        backgroundColor: severity.color,
+                        borderRadius: 999,
+                      }}
+                    />
+                  </View>
+                </View>
+              );
+            })}
           </AppCard>
         ) : null}
 
