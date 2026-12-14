@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from "react";
 import {
   Alert,
+  Modal,
+  Pressable,
   ScrollView,
   Text,
   TextInput,
@@ -10,8 +12,12 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useNavigation } from "@react-navigation/native";
 import { signOut } from "firebase/auth";
-import { auth } from "../services/firebaseConfig";
-import { updateLearnerDisplayName } from "../services/authService";
+import { auth, database } from "../services/firebaseConfig";
+import { onValue, ref } from "firebase/database";
+import {
+  updateLearnerAvatar,
+  updateLearnerDisplayName,
+} from "../services/authService";
 import { useAuthStore } from "../store/useAuthStore";
 import { CEFR_LEVELS } from "../constants";
 import {
@@ -19,7 +25,14 @@ import {
   saveLearnerCefrLevel,
   subscribeToLearnerMistakeProfile,
 } from "../services/learnerProfileService";
-import { subscribeToLearningStats } from "../services/progressService";
+import {
+  AVATAR_OPTIONS,
+  FRAME_OPTIONS,
+  isCustomizationUnlocked,
+  subscribeToLearningStats,
+  subscribeToRecentExercises,
+  subscribeToUserProgress,
+} from "../services/progressService";
 import { Ionicons } from "@expo/vector-icons";
 import {
   AppButton,
@@ -29,7 +42,39 @@ import {
   SectionHeader,
   StatusBadge,
 } from "../components/ui";
+import { AvatarWithFrame } from "../components/ui/AvatarWithFrame";
 import { colors, spacing } from "../theme/tokens";
+
+const WEEKDAY_SHORT = ["CN", "T2", "T3", "T4", "T5", "T6", "T7"];
+
+const getAccountTitle = (accountLevel = 1) => {
+  const level = Number(accountLevel) || 1;
+  if (level >= 9) return "Bậc thầy ngôn ngữ";
+  if (level >= 6) return "Chinh phục ngữ pháp";
+  if (level >= 4) return "Chiến binh ngôn ngữ";
+  if (level >= 2) return "Người học bền bỉ";
+  return "Người mới khởi hành";
+};
+
+const toLocalDateKey = (value) => {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+};
+
+const getMistakeSeverity = (count) => {
+  if (count >= 5) {
+    return { label: "Cần ưu tiên", color: colors.danger, bg: "#FEF2F2" };
+  }
+  if (count >= 3) {
+    return { label: "Cần chú ý", color: colors.warning, bg: colors.streakLight };
+  }
+  return { label: "Đang cải thiện", color: colors.accent, bg: colors.accentLight };
+};
 
 export const ProfileScreen = () => {
   const navigation = useNavigation();
@@ -60,7 +105,14 @@ export const ProfileScreen = () => {
     xpForNextLevel: 100,
     streakDays: 0,
     completedCount: 0,
+    achievements: {},
   });
+  const [avatarId, setAvatarId] = useState(user?.avatarId || "initial");
+  const [frameId, setFrameId] = useState(user?.frameId || "default");
+  const [avatarModalVisible, setAvatarModalVisible] = useState(false);
+  const [draftAvatarId, setDraftAvatarId] = useState(user?.avatarId || "initial");
+  const [draftFrameId, setDraftFrameId] = useState(user?.frameId || "default");
+  const [savingAvatar, setSavingAvatar] = useState(false);
   const [statsLoading, setStatsLoading] = useState(true);
   const [statsError, setStatsError] = useState("");
   const [statsRetry, setStatsRetry] = useState(0);
@@ -68,6 +120,12 @@ export const ProfileScreen = () => {
     counts: {},
     examples: {},
   });
+  const [userProgress, setUserProgress] = useState({
+    lastActive: null,
+    streakDays: 0,
+  });
+  const [recentExercises, setRecentExercises] = useState([]);
+  const [tutorTimestamps, setTutorTimestamps] = useState([]);
 
   useEffect(() => {
     setDisplayNameInput(displayName);
@@ -113,6 +171,55 @@ export const ProfileScreen = () => {
     );
   }, [uid, profileRetry]);
 
+  useEffect(() => {
+    const unsubProgress = subscribeToUserProgress(uid, (data) => {
+      setUserProgress({
+        lastActive: data?.lastActive || null,
+        streakDays: Number(data?.streakDays) || 0,
+      });
+    });
+    const unsubExercises = subscribeToRecentExercises(uid, (items) => {
+      setRecentExercises(Array.isArray(items) ? items : []);
+    });
+
+    let unsubTutor = null;
+    if (uid && uid !== "guest_user") {
+      unsubTutor = onValue(
+        ref(database, `tutorSessions/${uid}`),
+        (snapshot) => {
+          const sessions = snapshot.val() || {};
+          const timestamps = Object.values(sessions)
+            .map((s) => s?.completedAt || s?.updatedAt || s?.createdAt)
+            .filter(Boolean);
+          setTutorTimestamps(timestamps);
+        },
+        (error) =>
+          console.warn("Không thể tải lịch sử gia sư trong hồ sơ:", error)
+      );
+    } else {
+      setTutorTimestamps([]);
+    }
+
+    return () => {
+      if (typeof unsubProgress === "function") unsubProgress();
+      if (typeof unsubExercises === "function") unsubExercises();
+      if (typeof unsubTutor === "function") unsubTutor();
+    };
+  }, [uid, statsRetry]);
+
+  useEffect(() => {
+    if (!uid || uid === "guest_user") return undefined;
+    return onValue(
+      ref(database, `users/${uid}`),
+      (snapshot) => {
+        const data = snapshot.val() || {};
+        if (data.avatarId) setAvatarId(data.avatarId);
+        if (data.frameId) setFrameId(data.frameId);
+      },
+      (error) => console.warn("Không thể tải avatar trong hồ sơ:", error)
+    );
+  }, [uid]);
+
   const handleSelectLevel = async (levelId) => {
     if (savingLevel || levelId === currentLevel) return;
     const previousLevel = currentLevel;
@@ -146,9 +253,113 @@ export const ProfileScreen = () => {
     1,
     ...mistakeEntries.map(([, count]) => Number(count))
   );
+  const totalMistakeCount = mistakeEntries.reduce(
+    (sum, [, count]) => sum + Number(count),
+    0
+  );
   const accountLevelProgress = stats.xpForNextLevel
     ? Math.min(100, (stats.levelXp / stats.xpForNextLevel) * 100)
     : 0;
+  const accountTitle = getAccountTitle(stats.accountLevel || 1);
+
+  const activeDateKeys = new Set();
+  recentExercises.forEach((item) => {
+    const key = toLocalDateKey(item?.timestamp);
+    if (key) activeDateKeys.add(key);
+  });
+  tutorTimestamps.forEach((ts) => {
+    const key = toLocalDateKey(ts);
+    if (key) activeDateKeys.add(key);
+  });
+  const streakAnchor = userProgress.lastActive;
+  const streakCount = Math.max(
+    Number(userProgress.streakDays) || 0,
+    Number(stats.streakDays) || 0
+  );
+  if (streakAnchor) {
+    const streakSpan = Math.min(7, Math.max(1, streakCount));
+    const anchorDate = new Date(streakAnchor);
+    if (!Number.isNaN(anchorDate.getTime())) {
+      for (let offset = 0; offset < streakSpan; offset += 1) {
+        const day = new Date(
+          anchorDate.getFullYear(),
+          anchorDate.getMonth(),
+          anchorDate.getDate() - offset
+        );
+        const key = toLocalDateKey(day);
+        if (key) activeDateKeys.add(key);
+      }
+    }
+  }
+  const todayDate = new Date();
+  const last7Days = Array.from({ length: 7 }, (_, index) => {
+    const day = new Date(
+      todayDate.getFullYear(),
+      todayDate.getMonth(),
+      todayDate.getDate() - (6 - index)
+    );
+    const key = toLocalDateKey(day);
+    return {
+      key,
+      label: WEEKDAY_SHORT[day.getDay()],
+      dayNum: day.getDate(),
+      active: activeDateKeys.has(key),
+      isToday: index === 6,
+    };
+  });
+  const activeLast7Count = last7Days.filter((item) => item.active).length;
+
+  const badges = [
+    {
+      id: "xp_100",
+      title: "Khởi động 100 XP",
+      desc: "Đạt 100 XP tích lũy",
+      icon: "sparkles-outline",
+      tone: "streak",
+      unlocked: Number(stats.totalXp || 0) >= 100,
+    },
+    {
+      id: "xp_500",
+      title: "Chạm mốc 500 XP",
+      desc: "Đạt 500 XP tích lũy",
+      icon: "trophy-outline",
+      tone: "primary",
+      unlocked: Number(stats.totalXp || 0) >= 500,
+    },
+    {
+      id: "streak_3",
+      title: "Chuỗi 3 ngày",
+      desc: "Học 3 ngày liên tiếp",
+      icon: "flame-outline",
+      tone: "streak",
+      unlocked: Number(stats.streakDays || 0) >= 3,
+    },
+    {
+      id: "streak_7",
+      title: "Tuần lễ vàng",
+      desc: "Học 7 ngày liên tiếp",
+      icon: "ribbon-outline",
+      tone: "accent",
+      unlocked: Number(stats.streakDays || 0) >= 7,
+    },
+    {
+      id: "done_1",
+      title: "Bước đầu tiên",
+      desc: "Xong 1 bài / phiên",
+      icon: "checkmark-circle-outline",
+      tone: "success",
+      unlocked: Number(stats.completedCount || 0) >= 1,
+    },
+    {
+      id: "done_5",
+      title: "Chăm chỉ luyện tập",
+      desc: "Xong 5 bài / phiên",
+      icon: "medal-outline",
+      tone: "primary",
+      unlocked: Number(stats.completedCount || 0) >= 5,
+    },
+  ];
+  const unlockedBadgesCount = badges.filter((badge) => badge.unlocked).length;
 
   const handleSaveName = async () => {
     if (savingName) return;
@@ -178,16 +389,54 @@ export const ProfileScreen = () => {
   };
 
   const handleReviewWeakness = (type, count) => {
-    const example = mistakeProfile.examples?.[type]?.[0] || {};
+    const examples = Array.isArray(mistakeProfile.examples?.[type])
+      ? mistakeProfile.examples[type].slice(0, 3)
+      : [];
+    const mistakesContext = (examples.length ? examples : [{}]).map((example) => ({
+      ...example,
+      type,
+      count,
+    }));
     navigation.navigate("Quiz", {
-      topic: "Ngữ pháp",
+      topic: type === "vocabulary" ? "Từ vựng" : "Ngữ pháp",
       level: currentLevel,
       questionMode: "weakness_review",
       weaknessType: type,
-      mistakesContext: [{ ...example, type, count }],
+      mistakesContext,
       autoStart: true,
       retryAt: Date.now(),
     });
+  };
+
+  const avatarInitial =
+    String(displayName || "L").trim().charAt(0).toUpperCase() || "L";
+
+  const openAvatarModal = () => {
+    setDraftAvatarId(avatarId);
+    setDraftFrameId(frameId);
+    setAvatarModalVisible(true);
+  };
+
+  const handleSaveAvatar = async () => {
+    if (savingAvatar) return;
+    setSavingAvatar(true);
+    try {
+      const saved = await updateLearnerAvatar(uid, {
+        avatarId: draftAvatarId,
+        frameId: draftFrameId,
+      });
+      setAvatarId(saved.avatarId);
+      setFrameId(saved.frameId);
+      updateUserProfile({ avatarId: saved.avatarId, frameId: saved.frameId });
+      setAvatarModalVisible(false);
+    } catch (error) {
+      Alert.alert(
+        "Chưa lưu được avatar",
+        error.message || "Kiểm tra kết nối rồi thử lại."
+      );
+    } finally {
+      setSavingAvatar(false);
+    }
   };
 
   const handleLogout = () => {
@@ -217,7 +466,37 @@ export const ProfileScreen = () => {
         showsVerticalScrollIndicator={false}
       >
         <AppCard style={{ alignItems: "center", marginBottom: spacing.lg }}>
-          <IconBadge icon="person-outline" tone="primary" size={66} iconSize={32} style={{ borderRadius: 33, marginBottom: 12 }} />
+          <TouchableOpacity
+            accessibilityRole="button"
+            accessibilityLabel="Tùy chỉnh avatar và khung viền"
+            activeOpacity={0.82}
+            onPress={openAvatarModal}
+            style={{ position: "relative", marginBottom: 12 }}
+          >
+            <AvatarWithFrame
+              avatarId={avatarId}
+              frameId={frameId}
+              displayName={displayName}
+              size={72}
+            />
+            <View
+              style={{
+                position: "absolute",
+                bottom: -2,
+                right: -2,
+                width: 22,
+                height: 22,
+                borderRadius: 11,
+                backgroundColor: colors.surface,
+                borderWidth: 1,
+                borderColor: colors.border,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Ionicons name="color-palette-outline" size={12} color={colors.primary} />
+            </View>
+          </TouchableOpacity>
           {editingName ? (
             <View style={{ width: "100%", alignItems: "center" }}>
               <TextInput
@@ -351,15 +630,90 @@ export const ProfileScreen = () => {
             style={{
               alignSelf: "stretch",
               marginTop: spacing.md,
+              paddingTop: spacing.md,
+              borderTopWidth: 1,
+              borderTopColor: colors.border,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                marginBottom: spacing.sm,
+              }}
+            >
+              <Text style={{ color: colors.textSecondary, fontSize: 11, fontWeight: "700" }}>
+                Hoạt động 7 ngày gần nhất
+              </Text>
+              <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "700" }}>
+                {activeLast7Count}/7 ngày
+              </Text>
+            </View>
+            <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
+              {last7Days.map((day) => (
+                <View key={day.key} style={{ alignItems: "center", flex: 1 }}>
+                  <View
+                    style={{
+                      width: 30,
+                      height: 30,
+                      borderRadius: 15,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: day.active
+                        ? colors.accentLight
+                        : colors.surfaceAlt,
+                      borderWidth: day.isToday ? 1.5 : 1,
+                      borderColor: day.active
+                        ? colors.accent
+                        : day.isToday
+                          ? colors.primary
+                          : colors.border,
+                    }}
+                  >
+                    {day.active ? (
+                      <Ionicons name="checkmark" size={14} color={colors.accent} />
+                    ) : (
+                      <Text
+                        style={{
+                          fontSize: 10,
+                          fontWeight: "700",
+                          color: day.isToday ? colors.primary : colors.textMuted,
+                        }}
+                      >
+                        {day.dayNum}
+                      </Text>
+                    )}
+                  </View>
+                  <Text
+                    style={{
+                      marginTop: 4,
+                      fontSize: 10,
+                      fontWeight: day.isToday ? "700" : "500",
+                      color: day.isToday ? colors.primary : colors.textMuted,
+                    }}
+                  >
+                    {day.label}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          </View>
+          <View
+            style={{
+              alignSelf: "stretch",
+              marginTop: spacing.md,
               padding: spacing.md,
               borderRadius: 14,
               backgroundColor: colors.primaryLight,
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center" }}>
-              <Text style={{ flex: 1, color: colors.primaryDark, fontSize: 14, fontWeight: "800" }}>
-                Level {stats.accountLevel || 1}
-              </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+              <View style={{ flex: 1, marginRight: spacing.sm }}>
+                <Text style={{ color: colors.primaryDark, fontSize: 14, fontWeight: "800" }}>
+                  Level {stats.accountLevel || 1} · {accountTitle}
+                </Text>
+              </View>
               <Text style={{ color: colors.primary, fontSize: 11, fontWeight: "700" }}>
                 {statsLoading
                   ? "Đang tải..."
@@ -398,6 +752,67 @@ export const ProfileScreen = () => {
               </Text>
             </TouchableOpacity>
           ) : null}
+        </AppCard>
+
+        <SectionHeader
+          title="Huy hiệu"
+          actionLabel={`${unlockedBadgesCount}/${badges.length} đã mở`}
+        />
+        <AppCard style={{ marginBottom: spacing.lg }}>
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              justifyContent: "space-between",
+            }}
+          >
+            {badges.map((badge) => (
+              <View
+                key={badge.id}
+                style={{
+                  width: "48.5%",
+                  flexDirection: "row",
+                  alignItems: "center",
+                  padding: spacing.sm,
+                  marginBottom: spacing.sm,
+                  borderRadius: 12,
+                  borderWidth: 1,
+                  borderColor: badge.unlocked ? colors.primaryLight : colors.border,
+                  backgroundColor: badge.unlocked ? colors.surface : colors.surfaceAlt,
+                  opacity: badge.unlocked ? 1 : 0.65,
+                }}
+              >
+                <IconBadge
+                  icon={badge.unlocked ? badge.icon : "lock-closed-outline"}
+                  tone={badge.unlocked ? badge.tone : "neutral"}
+                  size={34}
+                  iconSize={16}
+                />
+                <View style={{ flex: 1, marginLeft: spacing.sm }}>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 12,
+                      fontWeight: "700",
+                      color: badge.unlocked ? colors.textPrimary : colors.textSecondary,
+                    }}
+                  >
+                    {badge.title}
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 10,
+                      color: colors.textMuted,
+                      marginTop: 1,
+                    }}
+                  >
+                    {badge.desc}
+                  </Text>
+                </View>
+              </View>
+            ))}
+          </View>
         </AppCard>
 
         <SectionHeader title="Trình độ mục tiêu" />
@@ -475,66 +890,107 @@ export const ProfileScreen = () => {
               </TouchableOpacity>
             </View>
           ) : mistakeEntries.length ? (
-            mistakeEntries.map(([type, count]) => {
-              const progressWidth = `${Math.max(
-                8,
-                (Number(count) / maxMistakeCount) * 100
-              )}%`;
-              return (
-                <View
-                  key={type}
-                  style={{
-                    borderTopWidth: 1,
-                    borderTopColor: colors.border,
-                    paddingVertical: spacing.sm,
-                  }}
-                >
-                  <View style={{ flexDirection: "row", alignItems: "center" }}>
-                    <Text className="flex-1 text-sm font-semibold text-slate-700">
-                      {MISTAKE_TYPE_LABELS[type] || type}
-                    </Text>
-                    <Text className="mr-3 text-xs font-bold text-amber-700">
-                      {count} lần
-                    </Text>
-                    <TouchableOpacity
-                      accessibilityRole="button"
-                      onPress={() => handleReviewWeakness(type, count)}
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        paddingVertical: 5,
-                        paddingHorizontal: 8,
-                        borderRadius: 10,
-                        backgroundColor: colors.primaryLight,
-                      }}
-                    >
-                      <Ionicons name="refresh-outline" size={13} color={colors.primary} />
-                      <Text style={{ color: colors.primary, fontSize: 11, fontWeight: "700", marginLeft: 3 }}>
-                        Ôn tập
-                      </Text>
-                    </TouchableOpacity>
-                  </View>
+            <>
+              <View
+                style={{
+                  flexDirection: "row",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  rowGap: 4,
+                  columnGap: spacing.sm,
+                  marginBottom: spacing.sm,
+                  paddingHorizontal: spacing.sm,
+                  paddingVertical: 8,
+                  borderRadius: 10,
+                  backgroundColor: colors.surfaceAlt,
+                }}
+              >
+                <Text style={{ fontSize: 11, fontWeight: "600", color: colors.textSecondary }}>
+                  Đang theo dõi {mistakeEntries.length} nhóm lỗi
+                </Text>
+                <Text style={{ fontSize: 11, fontWeight: "700", color: colors.primary }}>
+                  Tổng {totalMistakeCount} lượt · Chọn Ôn tập để luyện ngay
+                </Text>
+              </View>
+              {mistakeEntries.map(([type, count]) => {
+                const progressWidth = `${Math.max(
+                  8,
+                  (Number(count) / maxMistakeCount) * 100
+                )}%`;
+                const severity = getMistakeSeverity(Number(count));
+                return (
                   <View
+                    key={type}
                     style={{
-                      height: 5,
-                      overflow: "hidden",
-                      backgroundColor: colors.surfaceAlt,
-                      borderRadius: 999,
-                      marginTop: spacing.sm,
+                      borderTopWidth: 1,
+                      borderTopColor: colors.border,
+                      paddingVertical: spacing.sm,
                     }}
                   >
+                    <View style={{ flexDirection: "row", alignItems: "center" }}>
+                      <View style={{ flex: 1, marginRight: spacing.sm }}>
+                        <Text className="text-sm font-semibold text-slate-700">
+                          {MISTAKE_TYPE_LABELS[type] || type}
+                        </Text>
+                        <View style={{ flexDirection: "row", alignItems: "center", marginTop: 3 }}>
+                          <View
+                            style={{
+                              paddingHorizontal: 7,
+                              paddingVertical: 2,
+                              borderRadius: 999,
+                              backgroundColor: severity.bg,
+                            }}
+                          >
+                            <Text style={{ color: severity.color, fontSize: 10, fontWeight: "700" }}>
+                              {severity.label}
+                            </Text>
+                          </View>
+                          <Text className="ml-2 text-xs font-bold text-slate-500">
+                            {count} lần
+                          </Text>
+                        </View>
+                      </View>
+                      <TouchableOpacity
+                        accessibilityRole="button"
+                        onPress={() => handleReviewWeakness(type, count)}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          paddingVertical: 6,
+                          paddingHorizontal: 10,
+                          borderRadius: 10,
+                          backgroundColor: colors.primaryLight,
+                        }}
+                      >
+                        <Ionicons name="refresh-outline" size={13} color={colors.primary} />
+                        <Text style={{ color: colors.primary, fontSize: 11, fontWeight: "700", marginLeft: 3 }}>
+                          Ôn tập
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
                     <View
                       style={{
-                        width: progressWidth,
-                        height: "100%",
-                        backgroundColor: colors.accent,
+                        height: 5,
+                        overflow: "hidden",
+                        backgroundColor: colors.surfaceAlt,
                         borderRadius: 999,
+                        marginTop: spacing.sm,
                       }}
-                    />
+                    >
+                      <View
+                        style={{
+                          width: progressWidth,
+                          height: "100%",
+                          backgroundColor: severity.color,
+                          borderRadius: 999,
+                        }}
+                      />
+                    </View>
                   </View>
-                </View>
-              );
-            })
+                );
+              })}
+            </>
           ) : (
             <View>
               <Text className="text-sm leading-5 text-slate-500">
@@ -606,6 +1062,221 @@ export const ProfileScreen = () => {
           onPress={handleLogout}
         />
       </ScrollView>
+
+      <Modal
+        visible={avatarModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setAvatarModalVisible(false)}
+      >
+        <Pressable
+          onPress={() => setAvatarModalVisible(false)}
+          style={{
+            flex: 1,
+            backgroundColor: "rgba(15, 23, 42, 0.45)",
+            justifyContent: "flex-end",
+          }}
+        >
+          <Pressable
+            onPress={() => {}}
+            style={{
+              backgroundColor: colors.surface,
+              borderTopLeftRadius: 24,
+              borderTopRightRadius: 24,
+              padding: 20,
+              paddingBottom: Math.max(insets.bottom, 16) + 12,
+              maxHeight: "82%",
+            }}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                marginBottom: spacing.md,
+              }}
+            >
+              <Text className="text-base font-bold text-slate-800">
+                Avatar & Khung viền
+              </Text>
+              <TouchableOpacity
+                accessibilityRole="button"
+                onPress={() => setAvatarModalVisible(false)}
+                style={{ padding: 4 }}
+              >
+                <Ionicons name="close" size={22} color={colors.textSecondary} />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false}>
+              <Text className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">
+                Chọn Avatar
+              </Text>
+              <View
+                style={{
+                  flexDirection: "row",
+                  flexWrap: "wrap",
+                  justifyContent: "space-between",
+                  marginBottom: spacing.md,
+                }}
+              >
+                {AVATAR_OPTIONS.map((item) => {
+                  const unlocked = isCustomizationUnlocked(item, stats);
+                  const active = draftAvatarId === item.id;
+                  return (
+                    <TouchableOpacity
+                      key={item.id}
+                      disabled={!unlocked}
+                      activeOpacity={0.8}
+                      onPress={() => setDraftAvatarId(item.id)}
+                      style={{
+                        width: "31.5%",
+                        alignItems: "center",
+                        paddingVertical: 10,
+                        paddingHorizontal: 6,
+                        marginBottom: spacing.sm,
+                        borderRadius: 14,
+                        borderWidth: active ? 2 : 1,
+                        borderColor: active ? colors.primary : colors.border,
+                        backgroundColor: active
+                          ? colors.primaryLight
+                          : unlocked
+                            ? colors.surface
+                            : colors.surfaceAlt,
+                        opacity: unlocked ? 1 : 0.6,
+                      }}
+                    >
+                      <View
+                        style={{
+                          width: 40,
+                          height: 40,
+                          borderRadius: 20,
+                          backgroundColor: colors.surfaceAlt,
+                          alignItems: "center",
+                          justifyContent: "center",
+                          marginBottom: 4,
+                        }}
+                      >
+                        {!unlocked ? (
+                          <Ionicons name="lock-closed" size={18} color={colors.textMuted} />
+                        ) : item.icon ? (
+                          <Ionicons name={item.icon} size={20} color={colors.primary} />
+                        ) : (
+                          <Text style={{ fontSize: 16, fontWeight: "800", color: colors.primary }}>
+                            {avatarInitial}
+                          </Text>
+                        )}
+                      </View>
+                      <Text
+                        numberOfLines={1}
+                        className="text-xs font-semibold text-slate-700"
+                      >
+                        {item.label}
+                      </Text>
+                      <Text
+                        numberOfLines={1}
+                        className="text-[10px] text-slate-400 mt-0.5"
+                      >
+                        {unlocked ? "Đã mở" : item.unlockLabel}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              <Text className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">
+                Chọn Khung viền
+              </Text>
+              <View
+                style={{
+                  flexDirection: "row",
+                  flexWrap: "wrap",
+                  justifyContent: "space-between",
+                  marginBottom: spacing.lg,
+                }}
+              >
+                {FRAME_OPTIONS.map((item) => {
+                  const unlocked = isCustomizationUnlocked(item, stats);
+                  const active = draftFrameId === item.id;
+                  return (
+                    <TouchableOpacity
+                      key={item.id}
+                      disabled={!unlocked}
+                      activeOpacity={0.8}
+                      onPress={() => setDraftFrameId(item.id)}
+                      style={{
+                        width: "48.5%",
+                        flexDirection: "row",
+                        alignItems: "center",
+                        padding: 10,
+                        marginBottom: spacing.sm,
+                        borderRadius: 14,
+                        borderWidth: active ? 2 : 1,
+                        borderColor: active ? colors.primary : colors.border,
+                        backgroundColor: active
+                          ? colors.primaryLight
+                          : unlocked
+                            ? colors.surface
+                            : colors.surfaceAlt,
+                        opacity: unlocked ? 1 : 0.6,
+                      }}
+                    >
+                      <View
+                        style={{
+                          width: 36,
+                          height: 36,
+                          borderRadius: 18,
+                          borderWidth: 2.5,
+                          borderColor: item.borderColor,
+                          backgroundColor: item.bgColor,
+                          alignItems: "center",
+                          justifyContent: "center",
+                        }}
+                      >
+                        {!unlocked ? (
+                          <Ionicons name="lock-closed" size={14} color={colors.textMuted} />
+                        ) : item.badgeIcon ? (
+                          <Ionicons name={item.badgeIcon} size={15} color={item.badgeColor} />
+                        ) : (
+                          <View
+                            style={{
+                              width: 10,
+                              height: 10,
+                              borderRadius: 5,
+                              backgroundColor: item.borderColor,
+                            }}
+                          />
+                        )}
+                      </View>
+                      <View style={{ flex: 1, marginLeft: spacing.sm }}>
+                        <Text
+                          numberOfLines={1}
+                          className="text-xs font-bold text-slate-700"
+                        >
+                          {item.label}
+                        </Text>
+                        <Text
+                          numberOfLines={1}
+                          className="text-[10px] text-slate-400 mt-0.5"
+                        >
+                          {unlocked ? "Đã mở" : item.unlockLabel}
+                        </Text>
+                      </View>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              <AppButton
+                title="Lưu thay đổi"
+                icon="checkmark"
+                loading={savingAvatar}
+                onPress={handleSaveAvatar}
+              />
+            </ScrollView>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </ScreenContainer>
   );
 };
