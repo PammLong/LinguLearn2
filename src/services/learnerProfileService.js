@@ -104,3 +104,42 @@ export const recordLearnerMistakes = async (uid, mistakes, sourceId) => {
     { applyLocally: false }
   );
 };
+
+export const resolveLearnerMistake = async (uid, type, sourceId) => {
+  if (!uid || uid === "guest_user") return;
+  const mistakeType = normalizeMistakeType(type);
+  const safeSourceId = String(sourceId || "")
+    .replace(/[.#$/\[\]]/g, "_")
+    .slice(0, 100);
+  if (!safeSourceId) {
+    throw new Error("Thiếu mã nguồn để cập nhật lỗi đã ôn tập.");
+  }
+
+  await runTransaction(
+    ref(database, `userProgress/${uid}/mistakeProfile`),
+    (currentProfile) => {
+      const profile = currentProfile || {};
+      const reviewSources =
+        profile.reviewSources && typeof profile.reviewSources === "object"
+          ? profile.reviewSources
+          : {};
+      if (reviewSources[safeSourceId]) return;
+
+      const counts = { ...(profile.counts || {}) };
+      const currentCount = Number(counts[mistakeType]) || 0;
+      if (currentCount <= 0) return;
+
+      counts[mistakeType] = currentCount - 1;
+      const recentSources = Object.keys(reviewSources).slice(-99);
+      return {
+        ...profile,
+        counts,
+        reviewSources: Object.fromEntries(
+          [...recentSources, safeSourceId].map((id) => [id, true])
+        ),
+        updatedAt: Date.now(),
+      };
+    },
+    { applyLocally: false }
+  );
+};

@@ -127,6 +127,68 @@ const getQuizCefrGuidance = (level) => {
   return map[level] || map.B1;
 };
 
+const FALLBACK_QUESTIONS_BY_LEVEL = {
+  A1: [
+    { prompt: "I ___ a student.", options: ["am", "is", "are", "be"], correctAnswer: "am", explanation: "I đi với động từ to be am." },
+    { prompt: "She ___ apples.", options: ["like", "likes", "liking", "is like"], correctAnswer: "likes", explanation: "She là ngôi thứ ba số ít, động từ thêm -s." },
+    { prompt: "They ___ football every weekend.", options: ["plays", "playing", "play", "is play"], correctAnswer: "play", explanation: "They đi với động từ nguyên mẫu." },
+    { prompt: "There ___ a book on the table.", options: ["are", "is", "be", "were"], correctAnswer: "is", explanation: "Danh từ số ít dùng there is." },
+    { prompt: "We ___ breakfast at seven.", options: ["has", "having", "have", "is have"], correctAnswer: "have", explanation: "We đi với động từ have." },
+  ],
+  A2: [
+    { prompt: "Yesterday, we ___ to the museum.", options: ["go", "went", "gone", "going"], correctAnswer: "went", explanation: "Yesterday thường dùng thì quá khứ đơn." },
+    { prompt: "This bag is ___ than that one.", options: ["cheap", "cheapest", "cheaper", "more cheap"], correctAnswer: "cheaper", explanation: "Tính từ ngắn dùng dạng so sánh hơn -er." },
+    { prompt: "There isn't ___ milk in the fridge.", options: ["many", "some", "any", "a few"], correctAnswer: "any", explanation: "Any thường dùng trong câu phủ định." },
+    { prompt: "My brother ___ in this town last year.", options: ["lives", "lived", "live", "living"], correctAnswer: "lived", explanation: "Last year diễn tả thời điểm quá khứ." },
+    { prompt: "I'm going to stay home ___ it is raining.", options: ["because", "but", "so", "or"], correctAnswer: "because", explanation: "Because nối hành động với nguyên nhân." },
+  ],
+  B1: [
+    { prompt: "She has worked here ___ 2022.", options: ["for", "since", "during", "from"], correctAnswer: "since", explanation: "Since đi với mốc thời gian bắt đầu." },
+    { prompt: "If I ___ more time, I would learn Italian.", options: ["have", "had", "will have", "would have"], correctAnswer: "had", explanation: "Câu điều kiện loại hai dùng quá khứ đơn ở mệnh đề if." },
+    { prompt: "The meeting ___ until next Monday.", options: ["has postponed", "has been postponed", "postponed", "is postponing"], correctAnswer: "has been postponed", explanation: "Câu bị động hiện tại hoàn thành dùng has been + quá khứ phân từ." },
+    { prompt: "He asked me where I ___.", options: ["live", "do live", "lived", "will live"], correctAnswer: "lived", explanation: "Câu tường thuật lùi thì từ hiện tại về quá khứ." },
+    { prompt: "We arrived late ___ the heavy traffic.", options: ["although", "because of", "despite", "however"], correctAnswer: "because of", explanation: "Because of đứng trước cụm danh từ chỉ nguyên nhân." },
+  ],
+  B2: [
+    { prompt: "Hardly ___ the train when it began to move.", options: ["I had reached", "had I reached", "I reached", "did I reach"], correctAnswer: "had I reached", explanation: "Hardly đứng đầu câu yêu cầu đảo ngữ với trợ động từ." },
+    { prompt: "The proposal was rejected, ___ its potential benefits.", options: ["although", "despite", "because", "whereas"], correctAnswer: "despite", explanation: "Despite đi với cụm danh từ." },
+    { prompt: "If she had taken the earlier flight, she ___ here now.", options: ["would be", "will be", "would have been", "is"], correctAnswer: "would be", explanation: "Đây là câu điều kiện hỗn hợp: quá khứ ảnh hưởng hiện tại." },
+    { prompt: "The report, ___ was published yesterday, received praise.", options: ["that", "what", "which", "who"], correctAnswer: "which", explanation: "Which thay cho vật trong mệnh đề quan hệ không xác định." },
+    { prompt: "His explanation was clear and ___ with evidence.", options: ["supported", "supporting", "support", "supportive"], correctAnswer: "supported", explanation: "Cấu trúc song song dùng tính từ phân từ supported." },
+  ],
+  C1: [
+    { prompt: "Not until the data was reviewed ___ the error.", options: ["we noticed", "did we notice", "we had noticed", "noticed we"], correctAnswer: "did we notice", explanation: "Not until đầu câu cần đảo ngữ với did." },
+    { prompt: "Her argument is persuasive, but it does not ___ scrutiny.", options: ["withstand", "overcome", "sustain to", "endure with"], correctAnswer: "withstand", explanation: "Withstand scrutiny là kết hợp từ tự nhiên, nghĩa là đứng vững trước sự xem xét." },
+    { prompt: "The committee recommended that the proposal ___ revised.", options: ["is", "was", "be", "has been"], correctAnswer: "be", explanation: "Sau recommend that dùng giả định thức với động từ nguyên mẫu." },
+    { prompt: "So compelling ___ that the audience remained silent.", options: ["was her account", "her account was", "did her account", "her account did"], correctAnswer: "was her account", explanation: "So + tính từ đầu câu dùng đảo ngữ." },
+    { prompt: "The findings are significant, albeit ___ in scope.", options: ["limited", "limiting", "limit", "limitation"], correctAnswer: "limited", explanation: "Albeit có thể theo sau bởi tính từ hoặc cụm tính từ." },
+  ],
+};
+
+const createFallbackQuestions = (level, topic, count) => {
+  const safeLevel = FALLBACK_QUESTIONS_BY_LEVEL[level]
+    ? level
+    : "B1";
+  const bank = FALLBACK_QUESTIONS_BY_LEVEL[safeLevel];
+  return Array.from({ length: count }, (_, index) => {
+    const question = bank[index % bank.length];
+    return {
+      id: `fallback-${safeLevel}-${index + 1}`,
+      type: "multiple_choice",
+      prompt: question.prompt,
+      hint: "",
+      options: question.options,
+      correctAnswer: question.correctAnswer,
+      acceptedAnswers: [],
+      mistakeType: "other",
+      explanation: question.explanation,
+      topic,
+      level: safeLevel,
+      isFallback: true,
+    };
+  });
+};
+
 const requestQuizQuestions = async ({
   targetLanguage = "English",
   cefrLevel = "B1",
@@ -441,6 +503,10 @@ export const generateAdaptiveQuiz = async (
   numQuestions = 5,
   questionMode = "mixed"
 ) => {
+  if (!Number.isInteger(numQuestions) || numQuestions < 1 || numQuestions > 10) {
+    throw new Error("Số lượng câu hỏi phải từ 1 đến 10.");
+  }
+
   try {
     const generationOptions = {
       targetLanguage,
@@ -506,7 +572,7 @@ export const generateAdaptiveQuiz = async (
     }));
   } catch (error) {
     console.warn("Lỗi trong generateAdaptiveQuiz:", error?.message || error);
-    throw error;
+    return createFallbackQuestions(level, topic, numQuestions);
   }
 };
 
@@ -606,7 +672,7 @@ export const saveQuizResult = async (uid, resultData) => {
       ...payload,
     };
   } catch (error) {
-    console.error("Lỗi khi lưu kết quả bài tập (saveQuizResult):", error);
+    console.warn("Lỗi khi lưu kết quả bài tập (saveQuizResult):", error);
     throw error;
   }
 };

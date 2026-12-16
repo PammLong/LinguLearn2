@@ -18,6 +18,7 @@ import { useAuthStore } from "../store/useAuthStore";
 import { CEFR_LEVELS } from "../constants";
 import {
   MISTAKE_TYPE_LABELS,
+  resolveLearnerMistake,
   subscribeToLearnerMistakeProfile,
 } from "../services/learnerProfileService";
 import {
@@ -73,6 +74,8 @@ export const QuizScreen = () => {
   const insets = useSafeAreaInsets();
   const submittingRef = useRef(false);
   const gradingRef = useRef(false);
+  const startingRef = useRef(false);
+  const advancedQuestionRef = useRef(-1);
   const quizStartedAtRef = useRef(null);
 
   const storeUser = useAuthStore((state) => state.user);
@@ -105,6 +108,7 @@ export const QuizScreen = () => {
   const [answers, setAnswers] = useState({});
   const [gradedAnswers, setGradedAnswers] = useState([]);
   const [currentGrade, setCurrentGrade] = useState(null);
+  const [isFallbackQuiz, setIsFallbackQuiz] = useState(false);
   const [showHint, setShowHint] = useState(false);
   const [gradingCurrent, setGradingCurrent] = useState(false);
   const [gradingError, setGradingError] = useState("");
@@ -143,7 +147,7 @@ export const QuizScreen = () => {
     return subscribeToLearnerMistakeProfile(
       currentUser.uid,
       setMistakeProfile,
-      (error) => console.error("Không thể tải điểm yếu cho bài kiểm tra:", error)
+      (error) => console.warn("Không thể tải điểm yếu cho bài kiểm tra:", error)
     );
   }, [currentUser?.uid]);
 
@@ -153,6 +157,8 @@ export const QuizScreen = () => {
     .slice(0, 3);
 
   const handleStartQuiz = async (options = {}) => {
+    if (startingRef.current) return;
+    startingRef.current = true;
     const level = options.level || selectedLevel;
     const topic = options.topic || selectedTopic;
     const questionCount = options.numQuestions || selectedQuestionCount;
@@ -169,6 +175,7 @@ export const QuizScreen = () => {
     }
     setQuizState("loading");
     setSetupError("");
+    setIsFallbackQuiz(false);
     try {
       let focusedMistakes = suppliedMistakes;
       if (
@@ -198,6 +205,7 @@ export const QuizScreen = () => {
       }
 
       setQuestions(generatedQuestions);
+      setIsFallbackQuiz(generatedQuestions.some((question) => question.isFallback));
       quizStartedAtRef.current = Date.now();
       setCurrentIndex(0);
       setCurrentAnswer("");
@@ -218,6 +226,8 @@ export const QuizScreen = () => {
         error.message || "Vui lòng kiểm tra kết nối mạng và thử lại."
       );
       setQuizState("setup");
+    } finally {
+      startingRef.current = false;
     }
   };
 
@@ -329,6 +339,15 @@ export const QuizScreen = () => {
       setAnswers(finalAnswers);
       setCurrentGrade(result);
       setGradedAnswers(finalResults);
+      if (result.isCorrect && questionMode === "weakness_review") {
+        resolveLearnerMistake(
+          uid,
+          question.mistakeType,
+          `review-${quizStartedAtRef.current}-${question.id}`
+        ).catch((error) =>
+          console.warn("Không thể cập nhật tiến độ ôn tập:", error?.message || error)
+        );
+      }
 
       if (currentIndex === questions.length - 1) {
         await completeQuiz(
@@ -349,46 +368,64 @@ export const QuizScreen = () => {
   };
 
   const handleContinueAfterGradingError = async () => {
-    const question = questions[currentIndex];
-    const answer = String(currentAnswer || "").trim();
-    const fallbackResult = {
-      id: question.id,
-      questionId: question.id,
-      type: question.type,
-      prompt: question.prompt,
-      hint: question.hint || "",
-      userAnswer: answer,
-      isCorrect: false,
-      score: 0,
-      correctAnswer: question.correctAnswer,
-      acceptedAnswers: question.acceptedAnswers || [],
-      mistakeType: question.mistakeType || "other",
-      referenceAnswer: question.correctAnswer || "",
-      feedback: "Chưa thể chấm câu này do AI đang bận.",
-      explanation: question.explanation || "",
-    };
-    const finalAnswers = { ...answers, [currentIndex]: answer };
-    const finalResults = questions.map(
-      (_, index) =>
-        (index === currentIndex ? fallbackResult : gradedAnswers[index]) || null
-    );
-    setAnswers(finalAnswers);
-    setGradedAnswers(finalResults);
-    setGradingError("");
+    if (gradingRef.current || submittingRef.current) return;
+    gradingRef.current = true;
+    setGradingCurrent(true);
+    try {
+      const question = questions[currentIndex];
+      const answer = String(currentAnswer || "").trim();
+      const fallbackResult = {
+        id: question.id,
+        questionId: question.id,
+        type: question.type,
+        prompt: question.prompt,
+        hint: question.hint || "",
+        userAnswer: answer,
+        isCorrect: false,
+        score: 0,
+        correctAnswer: question.correctAnswer,
+        acceptedAnswers: question.acceptedAnswers || [],
+        mistakeType: question.mistakeType || "other",
+        referenceAnswer: question.correctAnswer || "",
+        feedback: "Chưa thể chấm câu này do AI đang bận.",
+        explanation: question.explanation || "",
+      };
+      const finalAnswers = { ...answers, [currentIndex]: answer };
+      const finalResults = questions.map(
+        (_, index) =>
+          (index === currentIndex ? fallbackResult : gradedAnswers[index]) ||
+          null
+      );
+      setAnswers(finalAnswers);
+      setGradedAnswers(finalResults);
+      setGradingError("");
 
-    if (currentIndex >= questions.length - 1) {
-      await completeQuiz(finalAnswers, finalResults.filter(Boolean));
-      return;
+      if (currentIndex >= questions.length - 1) {
+        await completeQuiz(finalAnswers, finalResults.filter(Boolean));
+        return;
+      }
+
+      setCurrentIndex((index) => index + 1);
+      setCurrentAnswer("");
+      setCurrentGrade(null);
+      setShowHint(false);
+    } finally {
+      gradingRef.current = false;
+      setGradingCurrent(false);
     }
-
-    setCurrentIndex((index) => index + 1);
-    setCurrentAnswer("");
-    setCurrentGrade(null);
-    setShowHint(false);
   };
 
   const handleNextQuestion = () => {
-    if (!currentGrade || currentIndex >= questions.length - 1) return;
+    if (
+      !currentGrade ||
+      gradingRef.current ||
+      submittingRef.current ||
+      currentIndex >= questions.length - 1 ||
+      advancedQuestionRef.current === currentIndex
+    ) {
+      return;
+    }
+    advancedQuestionRef.current = currentIndex;
     setCurrentIndex((index) => index + 1);
     setCurrentAnswer("");
     setCurrentGrade(null);
@@ -411,6 +448,9 @@ export const QuizScreen = () => {
     quizStartedAtRef.current = null;
     submittingRef.current = false;
     gradingRef.current = false;
+    startingRef.current = false;
+    advancedQuestionRef.current = -1;
+    setIsFallbackQuiz(false);
     setQuizState("setup");
   };
 
@@ -450,6 +490,7 @@ export const QuizScreen = () => {
                   key={level.id}
                   activeOpacity={0.8}
                   onPress={() => setSelectedLevel(level.id)}
+                  disabled={quizState === "loading"}
                   className={`p-4 rounded-2xl border flex-row items-center justify-between mb-2 ${
                     selected
                       ? "bg-blue-50 border-blue-500"
@@ -618,6 +659,7 @@ export const QuizScreen = () => {
             title="Bắt đầu làm bài"
             icon="play"
             onPress={handleStartQuiz}
+            loading={quizState === "loading"}
             style={{ marginBottom: spacing.xxl }}
           />
         </ScrollView>
@@ -852,6 +894,14 @@ export const QuizScreen = () => {
           />
         </View>
 
+        {isFallbackQuiz ? (
+          <View className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2">
+            <Text className="text-xs leading-5 text-amber-800">
+              AI đang tạm thời không khả dụng. Đang dùng câu hỏi trắc nghiệm dự phòng cấp độ {selectedLevel}.
+            </Text>
+          </View>
+        ) : null}
+
         <AppCard style={{ marginBottom: spacing.lg }}>
           <StatusBadge
             label={typeInfo?.label || "Câu hỏi"}
@@ -901,7 +951,7 @@ export const QuizScreen = () => {
                 <TouchableOpacity
                   key={`${index}-${option}`}
                   activeOpacity={0.8}
-                  disabled={Boolean(currentGrade) || gradingCurrent}
+                  disabled={Boolean(currentGrade) || gradingCurrent || saveStatus === "saving"}
                   onPress={() => gradeCurrentAnswer(option)}
                   className={`p-4 rounded-2xl border-2 flex-row items-center mb-3 ${
                     isCorrectOption
@@ -956,7 +1006,7 @@ export const QuizScreen = () => {
             <TextInput
               value={currentAnswer}
               onChangeText={setCurrentAnswer}
-              editable={!currentGrade && !gradingCurrent}
+              editable={!currentGrade && !gradingCurrent && saveStatus !== "saving"}
               placeholder={
                 isTranslation
                   ? "Nhập bản dịch tiếng Việt của bạn..."
@@ -985,7 +1035,7 @@ export const QuizScreen = () => {
             <View className="mt-3 flex-row gap-2">
               <TouchableOpacity
                 activeOpacity={0.8}
-                disabled={gradingCurrent}
+                disabled={gradingCurrent || saveStatus === "saving"}
                 onPress={() => gradeCurrentAnswer()}
                 className="flex-1 rounded-xl border border-amber-300 bg-white py-2.5 items-center justify-center"
               >
@@ -995,7 +1045,7 @@ export const QuizScreen = () => {
               </TouchableOpacity>
               <TouchableOpacity
                 activeOpacity={0.8}
-                disabled={gradingCurrent}
+                disabled={gradingCurrent || saveStatus === "saving"}
                 onPress={handleContinueAfterGradingError}
                 className="flex-1 rounded-xl bg-amber-600 py-2.5 items-center justify-center"
               >
@@ -1066,13 +1116,15 @@ export const QuizScreen = () => {
             }
             icon={currentIndex === questions.length - 1 ? "checkmark-done" : "arrow-forward"}
             onPress={handleNextQuestion}
+            disabled={gradingCurrent || saveStatus === "saving"}
           />
         ) : currentQuestion.type !== "multiple_choice" ? (
           <AppButton
             title={isTranslation ? "Chấm câu này bằng AI" : "Kiểm tra đáp án"}
             icon={isTranslation ? "sparkles-outline" : "checkmark"}
             onPress={() => gradeCurrentAnswer()}
-            disabled={!currentAnswer.trim() || gradingCurrent}
+            disabled={!currentAnswer.trim() || gradingCurrent || saveStatus === "saving"}
+            loading={gradingCurrent}
           />
         ) : null}
       </ScrollView>
