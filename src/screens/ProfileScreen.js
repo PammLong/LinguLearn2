@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Alert,
   Modal,
@@ -28,6 +28,8 @@ import {
 import {
   AVATAR_OPTIONS,
   FRAME_OPTIONS,
+  getCurrentISOWeekKey,
+  getOrCreateWeeklyReport,
   isCustomizationUnlocked,
   subscribeToLearningStats,
   subscribeToRecentExercises,
@@ -43,6 +45,7 @@ import {
   StatusBadge,
 } from "../components/ui";
 import { AvatarWithFrame } from "../components/ui/AvatarWithFrame";
+import { generateWeeklyProgressReport } from "../services/aiService";
 import { colors, spacing } from "../theme/tokens";
 
 const WEEKDAY_SHORT = ["CN", "T2", "T3", "T4", "T5", "T6", "T7"];
@@ -86,6 +89,9 @@ export const ProfileScreen = () => {
   const updateUserProfile = useAuthStore((state) => state.updateUserProfile);
   const logout = useAuthStore((state) => state.logout);
   const uid = auth.currentUser?.uid || user?.uid;
+  const savingLevelRef = useRef(false);
+  const savingAvatarRef = useRef(false);
+  const weeklyReportRequestRef = useRef(false);
   const displayName =
     user?.displayName ||
     auth.currentUser?.displayName ||
@@ -126,6 +132,10 @@ export const ProfileScreen = () => {
   });
   const [recentExercises, setRecentExercises] = useState([]);
   const [tutorTimestamps, setTutorTimestamps] = useState([]);
+  const [weeklyReport, setWeeklyReport] = useState(null);
+  const [weeklyReportWeekKey, setWeeklyReportWeekKey] = useState("");
+  const [weeklyReportLoading, setWeeklyReportLoading] = useState(false);
+  const [weeklyReportError, setWeeklyReportError] = useState("");
 
   useEffect(() => {
     setDisplayNameInput(displayName);
@@ -141,7 +151,7 @@ export const ProfileScreen = () => {
         setStatsLoading(false);
       },
       (error) => {
-        console.error("Không thể tải thống kê học tập:", error);
+        console.warn("Không thể tải thống kê học tập:", error);
         setStatsError("Chưa tải được thống kê học tập.");
         setStatsLoading(false);
       }
@@ -164,7 +174,7 @@ export const ProfileScreen = () => {
         setProfileLoading(false);
       },
       (error) => {
-        console.error("Không thể tải hồ sơ lỗi học tập:", error);
+        console.warn("Không thể tải hồ sơ lỗi học tập:", error);
         setProfileError("Không thể tải hồ sơ. Kiểm tra mạng rồi thử lại.");
         setProfileLoading(false);
       }
@@ -176,6 +186,8 @@ export const ProfileScreen = () => {
       setUserProgress({
         lastActive: data?.lastActive || null,
         streakDays: Number(data?.streakDays) || 0,
+        weeklyXp: Number(data?.weeklyXp) || 0,
+        cefrLevel: data?.cefrLevel || currentLevel,
       });
     });
     const unsubExercises = subscribeToRecentExercises(uid, (items) => {
@@ -221,20 +233,22 @@ export const ProfileScreen = () => {
   }, [uid]);
 
   const handleSelectLevel = async (levelId) => {
-    if (savingLevel || levelId === currentLevel) return;
+    if (savingLevelRef.current || levelId === currentLevel) return;
+    savingLevelRef.current = true;
     const previousLevel = currentLevel;
     setCurrentLevel(levelId);
     setSavingLevel(true);
     try {
       await saveLearnerCefrLevel(uid, levelId);
     } catch (error) {
-      console.error("Không thể lưu cấp độ CEFR:", error);
+      console.warn("Không thể lưu cấp độ CEFR:", error);
       setCurrentLevel(previousLevel);
       Alert.alert(
         "Chưa lưu được cấp độ",
         error.message || "Kiểm tra kết nối và quyền truy cập Firebase rồi thử lại."
       );
     } finally {
+      savingLevelRef.current = false;
       setSavingLevel(false);
     }
   };
@@ -257,6 +271,48 @@ export const ProfileScreen = () => {
     (sum, [, count]) => sum + Number(count),
     0
   );
+  const handleWeeklyReport = async () => {
+    if (
+      weeklyReportRequestRef.current ||
+      weeklyReportLoading ||
+      weeklyReportWeekKey === getCurrentISOWeekKey()
+    ) {
+      return;
+    }
+    if (!uid || uid === "guest_user") {
+      setWeeklyReportError("Đăng nhập để tạo và lưu báo cáo tuần.");
+      return;
+    }
+
+    weeklyReportRequestRef.current = true;
+    setWeeklyReportLoading(true);
+    setWeeklyReportError("");
+    const reportData = {
+      weeklyXp: Number(userProgress.weeklyXp) || 0,
+      streak: Number(stats.streakDays || userProgress.streakDays) || 0,
+      cefrLevel: currentLevel || userProgress.cefrLevel || "A1",
+      weakTopics: mistakeEntries.map(([type, count]) => ({
+        type: MISTAKE_TYPE_LABELS[type] || type,
+        count: Number(count),
+      })),
+    };
+    const weekKey = getCurrentISOWeekKey();
+    try {
+      const report = await getOrCreateWeeklyReport(
+        uid,
+        weekKey,
+        reportData,
+        generateWeeklyProgressReport
+      );
+      setWeeklyReport(report);
+      setWeeklyReportWeekKey(weekKey);
+    } catch (error) {
+      setWeeklyReportError(error.message || "Chưa tạo được báo cáo tuần.");
+    } finally {
+      weeklyReportRequestRef.current = false;
+      setWeeklyReportLoading(false);
+    }
+  };
   const accountLevelProgress = stats.xpForNextLevel
     ? Math.min(100, (stats.levelXp / stats.xpForNextLevel) * 100)
     : 0;
@@ -418,7 +474,19 @@ export const ProfileScreen = () => {
   };
 
   const handleSaveAvatar = async () => {
-    if (savingAvatar) return;
+    if (savingAvatarRef.current) return;
+    const nextAvatar = AVATAR_OPTIONS.find((item) => item.id === draftAvatarId);
+    const nextFrame = FRAME_OPTIONS.find((item) => item.id === draftFrameId);
+    if (
+      !nextAvatar ||
+      !nextFrame ||
+      !isCustomizationUnlocked(nextAvatar, stats) ||
+      !isCustomizationUnlocked(nextFrame, stats)
+    ) {
+      Alert.alert("Chưa mở khóa", "Bạn chưa đủ điều kiện chọn avatar hoặc khung viền này.");
+      return;
+    }
+    savingAvatarRef.current = true;
     setSavingAvatar(true);
     try {
       const saved = await updateLearnerAvatar(uid, {
@@ -435,6 +503,7 @@ export const ProfileScreen = () => {
         error.message || "Kiểm tra kết nối rồi thử lại."
       );
     } finally {
+      savingAvatarRef.current = false;
       setSavingAvatar(false);
     }
   };
@@ -1015,6 +1084,64 @@ export const ProfileScreen = () => {
           )}
         </AppCard>
 
+        <SectionHeader title="Báo cáo tiến độ tuần" />
+        <AppCard style={{ marginBottom: spacing.lg }}>
+          {weeklyReport && weeklyReportWeekKey === getCurrentISOWeekKey() ? (
+            <View>
+              <Text className="text-sm leading-5 text-slate-700">
+                {weeklyReport.summary}
+              </Text>
+              {weeklyReport.strengths?.length ? (
+                <View className="mt-3">
+                  <Text className="text-xs font-bold text-emerald-700">
+                    Điểm mạnh
+                  </Text>
+                  {weeklyReport.strengths.map((item, index) => (
+                    <Text key={`strength-${index}`} className="mt-1 text-xs text-slate-600">
+                      • {item}
+                    </Text>
+                  ))}
+                </View>
+              ) : null}
+              {weeklyReport.focusSuggestions?.length ? (
+                <View className="mt-3">
+                  <Text className="text-xs font-bold text-indigo-700">
+                    Tuần tới
+                  </Text>
+                  {weeklyReport.focusSuggestions.map((item, index) => (
+                    <Text key={`focus-${index}`} className="mt-1 text-xs text-slate-600">
+                      • {item}
+                    </Text>
+                  ))}
+                </View>
+              ) : null}
+              {weeklyReport.nextWeekGoal ? (
+                <Text className="mt-3 text-xs font-semibold text-slate-700">
+                  Mục tiêu: {weeklyReport.nextWeekGoal}
+                </Text>
+              ) : null}
+            </View>
+          ) : (
+            <>
+              <Text className="mb-3 text-xs leading-5 text-slate-500">
+                AI tổng hợp XP tuần, chuỗi học, CEFR và các nhóm lỗi cần chú ý.
+              </Text>
+              <AppButton
+                title="Tạo báo cáo AI"
+                icon="sparkles-outline"
+                onPress={handleWeeklyReport}
+                loading={weeklyReportLoading}
+                disabled={statsLoading || profileLoading || !uid || uid === "guest_user"}
+              />
+            </>
+          )}
+          {weeklyReportError ? (
+            <Text className="mt-2 text-xs leading-5 text-amber-700">
+              {weeklyReportError}
+            </Text>
+          ) : null}
+        </AppCard>
+
         <SectionHeader title="Tiện ích & Tài khoản" />
         <AppCard style={{ marginBottom: spacing.lg }}>
           <TouchableOpacity
@@ -1126,7 +1253,7 @@ export const ProfileScreen = () => {
                   return (
                     <TouchableOpacity
                       key={item.id}
-                      disabled={!unlocked}
+                      disabled={!unlocked || savingAvatar}
                       activeOpacity={0.8}
                       onPress={() => setDraftAvatarId(item.id)}
                       style={{
@@ -1201,7 +1328,7 @@ export const ProfileScreen = () => {
                   return (
                     <TouchableOpacity
                       key={item.id}
-                      disabled={!unlocked}
+                      disabled={!unlocked || savingAvatar}
                       activeOpacity={0.8}
                       onPress={() => setDraftFrameId(item.id)}
                       style={{

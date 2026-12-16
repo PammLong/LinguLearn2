@@ -6,7 +6,10 @@ import {
 } from "firebase/auth";
 import { ref, set, get, update } from "firebase/database";
 import { auth, database } from "./firebaseConfig";
-import { getCurrentISOWeekKey } from "./progressService";
+import {
+  calculateAccountLevelProgress,
+  getCurrentISOWeekKey,
+} from "./progressService";
 
 /**
  * Chuyển đổi mã lỗi Firebase Auth và Real-time Database thành thông báo tiếng Việt
@@ -207,22 +210,41 @@ export const updateLearnerAvatar = async (uid, { avatarId, frameId }) => {
   const nextFrameId = String(frameId || "default");
 
   if (uid !== "guest_user") {
+    const [userSnapshot, progressSnapshot] = await Promise.all([
+      get(ref(database, `users/${uid}`)),
+      get(ref(database, `userProgress/${uid}`)),
+    ]);
+    const userProfile = userSnapshot.val() || {};
+    const progress = progressSnapshot.val() || {};
+    const weekKey = getCurrentISOWeekKey();
+    const totalXp = Math.max(
+      0,
+      Number(progress.totalXp ?? progress.totalScore) || 0
+    );
+    const accountLevel =
+      Number(progress.accountLevel) ||
+      calculateAccountLevelProgress(totalXp).accountLevel;
+    const weeklyXp =
+      progress.weeklyXpWeekKey === weekKey
+        ? Math.max(0, Number(progress.weeklyXp) || 0)
+        : 0;
     const updates = {
       [`users/${uid}/avatarId`]: nextAvatarId,
       [`users/${uid}/frameId`]: nextFrameId,
+      [`weeklyLeaderboard/${weekKey}/${uid}`]: {
+        displayName:
+          userProfile.displayName ||
+          auth.currentUser?.displayName ||
+          "Học viên LinguLearn",
+        weeklyXp,
+        accountLevel,
+        cefrLevel:
+          userProfile.currentLevel || progress.cefrLevel || "A1",
+        avatarId: nextAvatarId,
+        frameId: nextFrameId,
+        updatedAt: Date.now(),
+      },
     };
-    const weekKey = getCurrentISOWeekKey();
-    try {
-      const lbSnap = await get(
-        ref(database, `weeklyLeaderboard/${weekKey}/${uid}`)
-      );
-      if (lbSnap.exists()) {
-        updates[`weeklyLeaderboard/${weekKey}/${uid}/avatarId`] = nextAvatarId;
-        updates[`weeklyLeaderboard/${weekKey}/${uid}/frameId`] = nextFrameId;
-      }
-    } catch (error) {
-      console.warn("Không thể kiểm tra leaderboard khi cập nhật avatar:", error);
-    }
     await update(ref(database), updates);
   }
 
