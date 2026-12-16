@@ -21,6 +21,7 @@
     "expo-file-system": "~18.0.12",
     "expo-font": "~13.0.4",
     "expo-keep-awake": "~14.0.3",
+    "expo-speech": "~13.0.1",
     "expo-status-bar": "~2.0.1",
     "firebase": "^11.10.0",
     "nativewind": "^4.1.23",

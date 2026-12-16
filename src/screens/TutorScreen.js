@@ -11,6 +11,7 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
+import * as Speech from "expo-speech";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { auth } from "../services/firebaseConfig";
 import { getFirebaseSyncErrorMessage } from "../services/firebaseError";
@@ -21,6 +22,7 @@ import {
   suggestTutorReplies,
   tutorReply,
 } from "../services/llmService";
+import { evaluateSpeakingPractice } from "../services/aiService";
 import {
   completeTutorSession,
   createTutorSession,
@@ -76,6 +78,7 @@ export const TutorScreen = () => {
   const [replySuggestions, setReplySuggestions] = useState([]);
   const [suggestionsLoading, setSuggestionsLoading] = useState(false);
   const [suggestionsError, setSuggestionsError] = useState("");
+  const [speakingPractice, setSpeakingPractice] = useState(false);
   const [retryContext, setRetryContext] = useState(null);
   const [mistakeProfile, setMistakeProfile] = useState({
     counts: {},
@@ -111,6 +114,42 @@ export const TutorScreen = () => {
     setSuggestionsError("");
     setErrorMessage("Phiên luyện tập đã kết thúc. Hãy bắt đầu một phiên mới.");
     setHistoryError("");
+  };
+
+  const getTutorResponse = async (text, history, activeSession, practice) => {
+    if (!practice) {
+      const reply = await tutorReply(
+        activeSession.topic,
+        history.map(({ role, text: messageText }) => ({
+          role,
+          text: messageText,
+        })),
+        text,
+        activeSession.cefrLevel || cefrLevel,
+        mistakeProfile
+      );
+      return { text: reply, speechText: reply };
+    }
+
+    const feedback = await evaluateSpeakingPractice(
+      text,
+      activeSession.cefrLevel || cefrLevel
+    );
+    return {
+      text: [
+        `Độ tự nhiên: ${feedback.naturalnessScore}/10`,
+        feedback.correctedSentence
+          ? `Câu gợi ý: ${feedback.correctedSentence}`
+          : "",
+        feedback.feedback,
+        feedback.pronunciationTip
+          ? `Gợi ý phát âm: ${feedback.pronunciationTip}`
+          : "",
+      ]
+        .filter(Boolean)
+        .join("\n"),
+      speechText: feedback.correctedSentence || text,
+    };
   };
 
   const handleStart = async () => {
@@ -214,15 +253,11 @@ export const TutorScreen = () => {
         phase !== "chatting"
       ) return;
 
-      const reply = await tutorReply(
-        session.topic,
-        messages.map(({ role, text: messageText }) => ({
-          role,
-          text: messageText,
-        })),
+      const response = await getTutorResponse(
         text,
-        session.cefrLevel || cefrLevel,
-        mistakeProfile
+        messages,
+        session,
+        speakingPractice
       );
       if (
         endingRef.current ||
@@ -236,7 +271,8 @@ export const TutorScreen = () => {
       const localAssistantMessage = {
         id: assistantMessageId,
         role: "model",
-        text: reply,
+        text: response.text,
+        speechText: response.speechText,
         timestamp: assistantTimestamp,
       };
       setMessages((current) => [...current, localAssistantMessage]);
@@ -245,7 +281,8 @@ export const TutorScreen = () => {
         session.id,
         {
           role: "model",
-          text: reply,
+          text: response.text,
+          speechText: response.speechText,
           timestamp: assistantTimestamp,
         }
       );
@@ -271,6 +308,7 @@ export const TutorScreen = () => {
       setRetryContext({
         text,
         history: messages,
+        speakingPractice,
       });
     } finally {
       sendInFlightRef.current = false;
@@ -293,12 +331,11 @@ export const TutorScreen = () => {
     setLoading(true);
     setErrorMessage("");
     try {
-      const reply = await tutorReply(
-        session.topic,
-        retryContext.history.map(({ role, text }) => ({ role, text })),
+      const response = await getTutorResponse(
         retryContext.text,
-        session.cefrLevel || cefrLevel,
-        mistakeProfile
+        retryContext.history,
+        session,
+        Boolean(retryContext.speakingPractice)
       );
       if (
         endingRef.current ||
@@ -309,12 +346,19 @@ export const TutorScreen = () => {
       const localId = `local-model-${timestamp}`;
       setMessages((current) => [
         ...current,
-        { id: localId, role: "model", text: reply, timestamp },
+        {
+          id: localId,
+          role: "model",
+          text: response.text,
+          speechText: response.speechText,
+          timestamp,
+        },
       ]);
       setRetryContext(null);
       const savedMessage = await saveTutorSessionMessage(uid, session.id, {
         role: "model",
-        text: reply,
+        text: response.text,
+        speechText: response.speechText,
         timestamp,
       });
       if (!savedMessage) {
@@ -502,6 +546,25 @@ export const TutorScreen = () => {
             {item.text}
           </Text>
         </View>
+        {!isUser ? (
+          <TouchableOpacity
+            accessibilityRole="button"
+            accessibilityLabel="Nghe đọc mẫu"
+            onPress={() => {
+              const sample = item.speechText || item.text;
+              if (sample) {
+                Speech.stop();
+                Speech.speak(sample, { language: "en-US", rate: 0.88 });
+              }
+            }}
+            className="mt-1 self-start flex-row items-center rounded-lg px-2 py-1"
+          >
+            <Ionicons name="volume-medium-outline" size={15} color={colors.accent} />
+            <Text className="ml-1 text-[11px] font-semibold text-emerald-700">
+              Nghe đọc mẫu
+            </Text>
+          </TouchableOpacity>
+        ) : null}
       </View>
     );
   };
@@ -745,23 +808,45 @@ export const TutorScreen = () => {
             <Text className="text-xs text-slate-500">
               Gợi ý theo CEFR {session?.cefrLevel || cefrLevel}
             </Text>
-            <TouchableOpacity
-              onPress={handleSuggestReplies}
-              disabled={suggestionsLoading || loading || ending}
-              className="rounded-xl bg-emerald-50 px-3 py-2"
-              style={{
-                opacity: suggestionsLoading || loading || ending ? 0.55 : 1,
-              }}
-            >
-              {suggestionsLoading ? (
-                <ActivityIndicator size="small" color={colors.accent} />
-              ) : (
-                <Text className="text-xs font-bold text-emerald-700">
-                  Gợi ý câu trả lời
+            <View className="flex-row">
+              <TouchableOpacity
+                onPress={() => setSpeakingPractice((active) => !active)}
+                disabled={loading || ending}
+                className={`mr-2 rounded-xl px-3 py-2 ${
+                  speakingPractice ? "bg-indigo-100" : "bg-slate-100"
+                }`}
+              >
+                <Text
+                  className={`text-xs font-bold ${
+                    speakingPractice ? "text-indigo-700" : "text-slate-600"
+                  }`}
+                >
+                  {speakingPractice ? "Đang luyện nói" : "Luyện nói nhanh"}
                 </Text>
-              )}
-            </TouchableOpacity>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={handleSuggestReplies}
+                disabled={suggestionsLoading || loading || ending}
+                className="rounded-xl bg-emerald-50 px-3 py-2"
+                style={{
+                  opacity: suggestionsLoading || loading || ending ? 0.55 : 1,
+                }}
+              >
+                {suggestionsLoading ? (
+                  <ActivityIndicator size="small" color={colors.accent} />
+                ) : (
+                  <Text className="text-xs font-bold text-emerald-700">
+                    Gợi ý câu trả lời
+                  </Text>
+                )}
+              </TouchableOpacity>
+            </View>
           </View>
+          {speakingPractice ? (
+            <Text className="px-4 pt-1 text-[11px] leading-4 text-slate-500">
+              Đọc câu trong hội thoại, rồi nhập lại câu bạn vừa luyện để nhận góp ý nhanh.
+            </Text>
+          ) : null}
           {suggestionsError ? (
             <View className="mx-4 mt-2 flex-row items-center justify-between rounded-xl bg-amber-50 p-3">
               <Text className="flex-1 text-xs leading-5 text-amber-800">
@@ -839,7 +924,11 @@ export const TutorScreen = () => {
             >
               <TextInput
                 className="mr-2 max-h-24 flex-1 rounded-2xl bg-slate-100 px-4 py-3 text-sm text-slate-800"
-                placeholder="Reply in English..."
+                placeholder={
+                  speakingPractice
+                    ? "Nhập câu bạn vừa luyện nói..."
+                    : "Reply in English..."
+                }
                 placeholderTextColor="#94a3b8"
                 value={inputText}
                 onChangeText={setInputText}

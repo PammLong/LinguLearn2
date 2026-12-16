@@ -480,6 +480,124 @@ export const evaluateTutorSession = (
   cefrLevel = "B1"
 ) => analyzeTutorConversation(topic, userMessages, cefrLevel);
 
+export const evaluateSpeakingPractice = async (transcript, cefrLevel = "B1") => {
+  const text = String(transcript || "").trim();
+  if (!text) throw new Error("Hãy nhập câu vừa luyện nói để nhận phản hồi.");
+
+  const prompt = `
+Bạn là trợ lý luyện nói tiếng Anh LinguLearn. Đánh giá câu tiếng Anh người học vừa luyện theo CEFR ${cefrLevel}.
+Nhận xét ngắn về độ tự nhiên, đưa câu sửa nếu cần và một gợi ý phát âm/trọng âm hữu ích dựa trên văn bản.
+Không khẳng định đã nghe âm thanh; chỉ đánh giá nội dung văn bản và gợi ý cách đọc.
+Trả JSON: {"naturalnessScore":8,"feedback":"...","correctedSentence":"...","pronunciationTip":"..."}
+`.trim();
+  const result = await requestGeminiJson(
+    prompt,
+    [{ role: "user", parts: [{ text }] }],
+    0.2
+  );
+  const score = Number(result.naturalnessScore);
+  if (!Number.isFinite(score)) {
+    throw new Error("AI chưa chấm được độ tự nhiên. Vui lòng thử lại.");
+  }
+  return {
+    naturalnessScore: Math.max(0, Math.min(10, score)),
+    feedback: typeof result.feedback === "string" ? result.feedback : "",
+    correctedSentence:
+      typeof result.correctedSentence === "string"
+        ? result.correctedSentence
+        : text,
+    pronunciationTip:
+      typeof result.pronunciationTip === "string"
+        ? result.pronunciationTip
+        : "",
+  };
+};
+
+export const generateDailyChallenge = async (
+  cefrLevel = "B1",
+  weakTopics = []
+) => {
+  const weaknessContext = Array.isArray(weakTopics)
+    ? weakTopics
+        .slice(0, 3)
+        .map((item) => `${item.type || item} (${item.count || 0})`)
+        .join(", ")
+    : "";
+  const prompt = `
+Tạo đúng 3 câu trắc nghiệm tiếng Anh ngắn cho thử thách học 3 phút.
+CEFR ${cefrLevel}: ${cefrGuidance(cefrLevel)}
+${weaknessContext ? `Ưu tiên các điểm yếu: ${weaknessContext}.` : ""}
+Mỗi câu có prompt, đúng 4 options là chuỗi, correctAnswer trùng một lựa chọn, explanation ngắn bằng tiếng Việt.
+Trả JSON: {"questions":[{"prompt":"...","options":["...","...","...","..."],"correctAnswer":"...","explanation":"..."}]}
+`.trim();
+  const result = await requestGeminiJson(
+    prompt,
+    [{ role: "user", parts: [{ text: "Tạo thử thách hôm nay." }] }],
+    0.3
+  );
+  const questions = Array.isArray(result.questions) ? result.questions : [];
+  if (questions.length !== 3) {
+    throw new Error("AI chưa tạo đủ 3 câu thử thách. Vui lòng thử lại.");
+  }
+  return questions.map((question, index) => {
+    const options = Array.isArray(question.options)
+      ? question.options.filter((option) => typeof option === "string")
+      : [];
+    const promptText = String(question.prompt || "").trim();
+    const correctAnswer = String(question.correctAnswer || "").trim();
+    if (
+      !promptText ||
+      options.length !== 4 ||
+      !options.includes(correctAnswer)
+    ) {
+      throw new Error(`Câu thử thách ${index + 1} chưa đúng định dạng.`);
+    }
+    return {
+      id: `daily-${index + 1}`,
+      prompt: promptText,
+      options,
+      correctAnswer,
+      explanation:
+        typeof question.explanation === "string" ? question.explanation : "",
+    };
+  });
+};
+
+export const generateWeeklyProgressReport = async ({
+  weeklyXp = 0,
+  streak = 0,
+  cefrLevel = "A1",
+  weakTopics = [],
+}) => {
+  const prompt = `
+Bạn là cố vấn học tập LinguLearn. Viết báo cáo tuần ngắn gọn, tích cực nhưng thực tế dựa trên dữ liệu:
+XP tuần: ${Number(weeklyXp) || 0}; chuỗi học hiện tại: ${Number(streak) || 0} ngày; CEFR: ${cefrLevel};
+điểm yếu: ${JSON.stringify(Array.isArray(weakTopics) ? weakTopics.slice(0, 5) : [])}.
+Không tự suy diễn dữ liệu chưa có. Trả JSON: {"summary":"...","strengths":["..."],"focusSuggestions":["..."],"nextWeekGoal":"..."}.
+`.trim();
+  const result = await requestGeminiJson(
+    prompt,
+    [{ role: "user", parts: [{ text: "Tạo báo cáo tiến độ tuần." }] }],
+    0.3
+  );
+  if (typeof result.summary !== "string" || !result.summary.trim()) {
+    throw new Error("AI chưa tạo được báo cáo tuần. Vui lòng thử lại.");
+  }
+  return {
+    summary: result.summary.trim(),
+    strengths: Array.isArray(result.strengths)
+      ? result.strengths.filter((item) => typeof item === "string").slice(0, 3)
+      : [],
+    focusSuggestions: Array.isArray(result.focusSuggestions)
+      ? result.focusSuggestions
+          .filter((item) => typeof item === "string")
+          .slice(0, 3)
+      : [],
+    nextWeekGoal:
+      typeof result.nextWeekGoal === "string" ? result.nextWeekGoal : "",
+  };
+};
+
 export const gradeTranslations = async (
   input,
   cefrLevel = "B1"

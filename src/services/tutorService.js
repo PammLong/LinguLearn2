@@ -91,6 +91,9 @@ export const saveTutorSessionMessage = async (uid, sessionId, message) => {
     role: message.role,
     text: message.text,
     timestamp: message.timestamp || Date.now(),
+    ...(typeof message.speechText === "string"
+      ? { speechText: message.speechText }
+      : {}),
   };
   const writeMessage = (currentSession) => {
     let firstUpdate = true;
