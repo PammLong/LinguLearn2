@@ -60,7 +60,7 @@ export const HomeScreen = () => {
   const currentLevel = useAuthStore((state) => state.currentLevel);
   const logoutStore = useAuthStore((state) => state.logout);
   const currentUser = auth.currentUser || storeUser;
-  const uid = currentUser?.uid || "guest_user";
+  const uid = auth.currentUser?.uid || storeUser?.uid || "guest_user";
   const dailyLoadKeyRef = useRef("");
   const dailyCompletionRef = useRef(false);
 
@@ -258,6 +258,17 @@ export const HomeScreen = () => {
       });
   }, [uid, currentLevel, mistakeProfileReady, dailyChallengeRetry, dailyDateKey]);
 
+  const handleDailyChallengeReload = () => {
+    dailyLoadKeyRef.current = "";
+    setDailyChallenge(null);
+    setDailyChallengeError("");
+    setDailyChallengeLoading(true);
+    setDailyQuestionIndex(0);
+    setDailyAnswer("");
+    setDailyAnswers([]);
+    setDailyChallengeRetry((value) => value + 1);
+  };
+
   const handleDailyChallengeNext = async () => {
     if (!dailyAnswer || dailyChallengeBusy || dailyChallenge?.completed) return;
     const nextAnswers = [...dailyAnswers, dailyAnswer];
@@ -269,15 +280,19 @@ export const HomeScreen = () => {
     }
 
     if (dailyCompletionRef.current) return;
+    const challengeUid = uid;
+    const dateKey = dailyDateKey;
+    const fallbackChallenge = dailyChallenge;
     dailyCompletionRef.current = true;
     setDailyChallengeBusy(true);
     setDailyChallengeError("");
     try {
       const completed = await completeDailyChallenge(
-        uid,
-        dailyChallenge.dateKey,
+        challengeUid,
+        dateKey,
         currentLevel,
-        nextAnswers
+        nextAnswers,
+        fallbackChallenge
       );
       setDailyChallenge(completed);
       setDailyAnswers(nextAnswers);
@@ -471,7 +486,7 @@ export const HomeScreen = () => {
                 title="Thử tải lại"
                 icon="refresh-outline"
                 variant="secondary"
-                onPress={() => setDailyChallengeRetry((value) => value + 1)}
+                onPress={handleDailyChallengeReload}
                 style={{ alignSelf: "flex-start", marginTop: spacing.sm }}
               />
             </View>
@@ -541,9 +556,7 @@ export const HomeScreen = () => {
                     title="Tải lại trạng thái"
                     icon="refresh-outline"
                     variant="secondary"
-                    onPress={() =>
-                      setDailyChallengeRetry((value) => value + 1)
-                    }
+                    onPress={handleDailyChallengeReload}
                     style={{ alignSelf: "flex-start", marginTop: spacing.xs }}
                   />
                 </View>
@@ -569,7 +582,7 @@ export const HomeScreen = () => {
               title="Thử thách chưa sẵn sàng"
               description="Tải lại để tạo 3 câu luyện tập ngắn cho hôm nay."
               actionLabel="Tạo thử thách"
-              onAction={() => setDailyChallengeRetry((value) => value + 1)}
+              onAction={handleDailyChallengeReload}
               style={{ paddingVertical: spacing.sm }}
             />
           )}

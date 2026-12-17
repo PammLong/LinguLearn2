@@ -6,6 +6,14 @@
     "version": "1.0.0",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
+    "plugins": [
+      [
+        "expo-av",
+        {
+          "microphonePermission": "Cho phép LinguLearn sử dụng micro để luyện tiếng Anh."
+        }
+      ]
+    ],
     "splash": {
       "backgroundColor": "#ffffff"
     },

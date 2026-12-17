@@ -11,6 +11,8 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
+import { Audio } from "expo-av";
+import * as FileSystem from "expo-file-system";
 import * as Speech from "expo-speech";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { auth } from "../services/firebaseConfig";
@@ -22,7 +24,10 @@ import {
   suggestTutorReplies,
   tutorReply,
 } from "../services/llmService";
-import { evaluateSpeakingPractice } from "../services/aiService";
+import {
+  evaluateSpeakingPractice,
+  getTutorAudioResponse,
+} from "../services/aiService";
 import {
   completeTutorSession,
   createTutorSession,
@@ -48,10 +53,41 @@ const TOPIC_SUGGESTIONS = [
 ];
 
 const formatTutorError = (error) => {
-  if (error.message?.includes("Network request failed")) {
+  const message = String(error?.message || "");
+  if (/network|fetch failed|offline/i.test(message)) {
     return "Không có kết nối mạng. Kiểm tra internet rồi thử lại.";
   }
-  return error.message || "Đã có lỗi xảy ra. Vui lòng thử lại.";
+  if (/timeout|timed out|mất quá nhiều thời gian/i.test(message)) {
+    return "Yêu cầu mất quá nhiều thời gian. Kiểm tra mạng rồi thử lại.";
+  }
+  return message || "Đã có lỗi xảy ra. Vui lòng thử lại.";
+};
+
+const MAX_VOICE_RECORDING_MS = 12000;
+
+const readAudioBase64 = async (uri) => {
+  if (Platform.OS === "web") {
+    const response = await fetch(uri);
+    if (!response.ok) throw new Error("Không thể đọc bản ghi âm.");
+    const blob = await response.blob();
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error("Không thể đọc bản ghi âm."));
+      reader.onloadend = () => {
+        const dataUrl = String(reader.result || "");
+        const base64 = dataUrl.split(",")[1] || "";
+        if (!base64) {
+          reject(new Error("Bản ghi âm bị rỗng."));
+          return;
+        }
+        resolve(base64);
+      };
+      reader.readAsDataURL(blob);
+    });
+  }
+  return FileSystem.readAsStringAsync(uri, {
+    encoding: FileSystem.EncodingType.Base64,
+  });
 };
 
 export const TutorScreen = () => {
@@ -61,6 +97,11 @@ export const TutorScreen = () => {
   const startInFlightRef = useRef(false);
   const sendInFlightRef = useRef(false);
   const endingRef = useRef(false);
+  const recordingRef = useRef(null);
+  const recordingTimeoutRef = useRef(null);
+  const recordingStartedAtRef = useRef(0);
+  const audioSendInFlightRef = useRef(false);
+  const audioRetryRef = useRef(null);
   const suggestionRequestRef = useRef(0);
   const storeUser = useAuthStore((state) => state.user);
   const cefrLevel = useAuthStore((state) => state.currentLevel);
@@ -79,11 +120,38 @@ export const TutorScreen = () => {
   const [suggestionsLoading, setSuggestionsLoading] = useState(false);
   const [suggestionsError, setSuggestionsError] = useState("");
   const [speakingPractice, setSpeakingPractice] = useState(false);
+  const [audioStatus, setAudioStatus] = useState("idle");
+  const [voiceNotice, setVoiceNotice] = useState("");
+  const [voiceRetryAvailable, setVoiceRetryAvailable] = useState(false);
+  const [autoReadReplies, setAutoReadReplies] = useState(true);
+  const [isSpeaking, setIsSpeaking] = useState(false);
   const [retryContext, setRetryContext] = useState(null);
   const [mistakeProfile, setMistakeProfile] = useState({
     counts: {},
     examples: {},
   });
+
+  React.useEffect(() => {
+    return () => {
+      if (recordingTimeoutRef.current) {
+        clearTimeout(recordingTimeoutRef.current);
+      }
+      if (recordingRef.current) {
+        recordingRef.current.stopAndUnloadAsync().catch((error) =>
+          console.warn("Không thể dừng bản ghi khi đóng màn hình:", error?.message || error)
+        );
+      }
+      if (audioRetryRef.current?.uri) {
+        FileSystem.deleteAsync(audioRetryRef.current.uri, { idempotent: true }).catch(
+          (error) =>
+            console.warn("Không thể xóa audio tạm:", error?.message || error)
+        );
+      }
+      Speech.stop().catch((error) =>
+        console.warn("Không thể dừng đọc phản hồi:", error?.message || error)
+      );
+    };
+  }, []);
 
   React.useEffect(() => {
     if (!uid) {
@@ -93,12 +161,311 @@ export const TutorScreen = () => {
     return subscribeToLearnerMistakeProfile(
       uid,
       setMistakeProfile,
-      (error) => console.error("Không thể tải điểm yếu cho Gia sư AI:", error)
+      (error) => console.warn("Không thể tải điểm yếu cho Gia sư AI:", error)
     );
   }, [uid]);
 
+  const readTutorMessage = (text) => {
+    if (!text) return;
+    Speech.stop()
+      .then(() =>
+        Speech.speak(text, {
+          language: "en-US",
+          rate: 0.88,
+          onStart: () => setIsSpeaking(true),
+          onDone: () => setIsSpeaking(false),
+          onStopped: () => setIsSpeaking(false),
+          onError: (error) => {
+            setIsSpeaking(false);
+            console.warn("Không thể đọc phản hồi Gia sư AI:", error);
+            setVoiceNotice("Không thể phát âm thanh. Bạn vẫn có thể đọc phản hồi.");
+          },
+        })
+      )
+      .catch((error) => {
+        setIsSpeaking(false);
+        console.warn("Không thể đọc phản hồi Gia sư AI:", error?.message || error);
+        setVoiceNotice("Không thể phát âm thanh. Bạn vẫn có thể đọc phản hồi.");
+      });
+  };
+
+  const speakTutorReply = (text) => {
+    if (autoReadReplies) readTutorMessage(text);
+  };
+
+  const handleStopSpeaking = () => {
+    Speech.stop()
+      .then(() => setIsSpeaking(false))
+      .catch((error) => {
+        console.warn("Không thể dừng đọc phản hồi:", error?.message || error);
+        setVoiceNotice("Không thể dừng âm thanh. Vui lòng thử lại.");
+      });
+  };
+
+  const handleAudioSend = async (uri, mimeType) => {
+    if (audioSendInFlightRef.current || !session || !uid) return;
+    audioSendInFlightRef.current = true;
+    sendInFlightRef.current = true;
+    setAudioStatus("sending");
+    setLoading(true);
+    setVoiceNotice("Đang gửi audio và chờ Gia sư AI phản hồi...");
+    setVoiceRetryAvailable(false);
+    try {
+      const audioBase64 = await readAudioBase64(uri);
+      const response = await getTutorAudioResponse({
+        audioBase64,
+        mimeType,
+        topic: session.topic,
+        history: messages,
+        cefrLevel: session.cefrLevel || cefrLevel,
+        weaknessProfile: mistakeProfile,
+      });
+      if (
+        activeSessionIdRef.current !== session.id ||
+        phase !== "chatting"
+      ) {
+        await FileSystem.deleteAsync(uri, { idempotent: true }).catch((error) =>
+          console.warn("Không thể xóa audio tạm:", error?.message || error)
+        );
+        return;
+      }
+      audioRetryRef.current = null;
+      await FileSystem.deleteAsync(uri, { idempotent: true }).catch((error) =>
+        console.warn("Không thể xóa audio đã gửi:", error?.message || error)
+      );
+      setVoiceNotice("");
+
+      const userTimestamp = Date.now();
+      const userMessageId = `local-user-${userTimestamp}`;
+      const userMessage = {
+        id: userMessageId,
+        role: "user",
+        text: response.transcript,
+        timestamp: userTimestamp,
+      };
+      setMessages((current) => [...current, userMessage]);
+      try {
+        const savedUserMessage = await saveTutorSessionMessage(
+          uid,
+          session.id,
+          userMessage
+        );
+        if (!savedUserMessage) {
+          handleInactiveSession(session.id);
+          return;
+        }
+        setMessages((current) =>
+          current.map((message) =>
+            message.id === userMessageId ? savedUserMessage : message
+          )
+        );
+      } catch (error) {
+        setHistoryError(getFirebaseSyncErrorMessage(error));
+      }
+
+      const assistantTimestamp = Date.now();
+      const assistantMessageId = `local-model-${assistantTimestamp}`;
+      const assistantMessage = {
+        id: assistantMessageId,
+        role: "model",
+        text: response.text,
+        speechText: response.speechText,
+        timestamp: assistantTimestamp,
+      };
+      setMessages((current) => [...current, assistantMessage]);
+      try {
+        const savedAssistantMessage = await saveTutorSessionMessage(
+          uid,
+          session.id,
+          assistantMessage
+        );
+        if (!savedAssistantMessage) {
+          setMessages((current) =>
+            current.filter((message) => message.id !== assistantMessageId)
+          );
+          handleInactiveSession(session.id);
+          return;
+        }
+        setMessages((current) =>
+          current.map((message) =>
+            message.id === assistantMessageId ? savedAssistantMessage : message
+          )
+        );
+      } catch (error) {
+        setHistoryError(getFirebaseSyncErrorMessage(error));
+      }
+      speakTutorReply(response.speechText || response.text);
+    } catch (error) {
+      console.warn("Không thể gửi audio tới Gia sư AI:", error?.message || error);
+      audioRetryRef.current = { uri, mimeType };
+      setVoiceRetryAvailable(true);
+      setVoiceNotice(formatTutorError(error));
+    } finally {
+      audioSendInFlightRef.current = false;
+      sendInFlightRef.current = false;
+      setAudioStatus("idle");
+      setLoading(false);
+    }
+  };
+
+  const stopAudioRecording = async () => {
+    const recording = recordingRef.current;
+    if (!recording) return;
+    recordingRef.current = null;
+    if (recordingTimeoutRef.current) {
+      clearTimeout(recordingTimeoutRef.current);
+      recordingTimeoutRef.current = null;
+    }
+    setAudioStatus("sending");
+    try {
+      await recording.stopAndUnloadAsync();
+      await Audio.setAudioModeAsync({
+        allowsRecordingIOS: false,
+        playsInSilentModeIOS: true,
+      }).catch((error) =>
+        console.warn("Không thể khôi phục chế độ âm thanh:", error?.message || error)
+      );
+      const duration = Date.now() - recordingStartedAtRef.current;
+      const uri = recording.getURI();
+      if (!uri) throw new Error("Không thể lưu bản ghi âm.");
+      if (duration < 500) {
+        await FileSystem.deleteAsync(uri, { idempotent: true });
+        setAudioStatus("idle");
+        setVoiceNotice("Bản ghi quá ngắn. Hãy nói thêm rồi thử lại.");
+        return;
+      }
+      if (duration > 15000) {
+        await FileSystem.deleteAsync(uri, { idempotent: true });
+        setAudioStatus("idle");
+        setVoiceNotice("Bản ghi vượt quá 15 giây. Hãy ghi âm ngắn hơn.");
+        return;
+      }
+      await handleAudioSend(
+        uri,
+        Platform.OS === "web" ? "audio/webm" : "audio/mp4"
+      );
+    } catch (error) {
+      console.warn("Không thể hoàn tất ghi âm:", error?.message || error);
+      await Audio.setAudioModeAsync({
+        allowsRecordingIOS: false,
+        playsInSilentModeIOS: true,
+      }).catch((modeError) =>
+        console.warn("Không thể khôi phục chế độ âm thanh:", modeError?.message || modeError)
+      );
+      setAudioStatus("idle");
+      setVoiceNotice("Không thể xử lý bản ghi. Hãy thử ghi âm lại.");
+    }
+  };
+
+  const cancelAudioRecording = async () => {
+    const recording = recordingRef.current;
+    recordingRef.current = null;
+    if (recordingTimeoutRef.current) {
+      clearTimeout(recordingTimeoutRef.current);
+      recordingTimeoutRef.current = null;
+    }
+
+    if (recording) {
+      try {
+        await recording.stopAndUnloadAsync();
+        const uri = recording.getURI();
+        if (uri) {
+          await FileSystem.deleteAsync(uri, { idempotent: true });
+        }
+      } catch (error) {
+        console.warn("Không thể hủy bản ghi âm:", error?.message || error);
+      }
+    }
+    await Audio.setAudioModeAsync({
+      allowsRecordingIOS: false,
+      playsInSilentModeIOS: true,
+    }).catch((error) =>
+      console.warn("Không thể khôi phục chế độ âm thanh:", error?.message || error)
+    );
+    setAudioStatus("idle");
+  };
+
+  const handleMicrophone = async () => {
+    if (audioStatus === "recording") {
+      await stopAudioRecording();
+      return;
+    }
+    if (
+      loading ||
+      ending ||
+      phase !== "chatting" ||
+      audioStatus !== "idle"
+    ) {
+      return;
+    }
+
+    let recording;
+    try {
+      const permission = await Audio.requestPermissionsAsync();
+      if (!permission.granted) {
+        throw new Error("MIC_PERMISSION_DENIED");
+      }
+      await Audio.setAudioModeAsync({
+        allowsRecordingIOS: true,
+        playsInSilentModeIOS: true,
+      });
+      await Speech.stop().catch((error) =>
+        console.warn("Không thể dừng đọc trước khi ghi âm:", error?.message || error)
+      );
+
+      const previousRetry = audioRetryRef.current;
+      audioRetryRef.current = null;
+      setVoiceRetryAvailable(false);
+      setVoiceNotice("");
+      if (previousRetry?.uri) {
+        await FileSystem.deleteAsync(previousRetry.uri, {
+          idempotent: true,
+        }).catch((error) =>
+          console.warn("Không thể xóa audio tạm cũ:", error?.message || error)
+        );
+      }
+
+      recording = new Audio.Recording();
+      recordingRef.current = recording;
+      await recording.prepareToRecordAsync(
+        Audio.RecordingOptionsPresets.HIGH_QUALITY
+      );
+      await recording.startAsync();
+      recordingStartedAtRef.current = Date.now();
+      setAudioStatus("recording");
+      recordingTimeoutRef.current = setTimeout(
+        stopAudioRecording,
+        MAX_VOICE_RECORDING_MS
+      );
+    } catch (error) {
+      console.warn("Không thể bắt đầu ghi âm:", error?.message || error);
+      recordingRef.current = null;
+      if (recording) {
+        await recording.stopAndUnloadAsync().catch((recordingError) =>
+          console.warn(
+            "Không thể giải phóng bản ghi lỗi:",
+            recordingError?.message || recordingError
+          )
+        );
+      }
+      await Audio.setAudioModeAsync({
+        allowsRecordingIOS: false,
+        playsInSilentModeIOS: true,
+      }).catch((modeError) =>
+        console.warn("Không thể khôi phục chế độ âm thanh:", modeError?.message || modeError)
+      );
+      setAudioStatus("idle");
+      setVoiceNotice(
+        error?.message === "MIC_PERMISSION_DENIED"
+          ? "Cần cấp quyền micro để ghi âm. Hãy cho phép trong cài đặt ứng dụng."
+          : "Không thể mở micro hoặc thiết bị chưa hỗ trợ ghi âm. Hãy thử lại."
+      );
+    }
+  };
+
   const handleInactiveSession = (sessionId) => {
     if (activeSessionIdRef.current !== sessionId) return;
+    if (recordingRef.current) cancelAudioRecording();
     activeSessionIdRef.current = null;
     endingRef.current = false;
     setEnding(false);
@@ -195,6 +562,7 @@ export const TutorScreen = () => {
     const text = inputText.trim();
     if (
       !text ||
+      audioStatus !== "idle" ||
       loading ||
       ending ||
       endingRef.current ||
@@ -207,6 +575,7 @@ export const TutorScreen = () => {
 
     sendInFlightRef.current = true;
     setInputText("");
+    setVoiceNotice("");
     setLoading(true);
     setErrorMessage("");
     setRetryContext(null);
@@ -298,6 +667,7 @@ export const TutorScreen = () => {
           message.id === assistantMessageId ? savedAssistantMessage : message
         )
       );
+      speakTutorReply(response.speechText || response.text);
     } catch (error) {
       if (
         endingRef.current ||
@@ -373,6 +743,7 @@ export const TutorScreen = () => {
           message.id === localId ? savedMessage : message
         )
       );
+      speakTutorReply(response.speechText || response.text);
     } catch (error) {
       setErrorMessage(formatTutorError(error));
     } finally {
@@ -424,6 +795,7 @@ export const TutorScreen = () => {
       sendInFlightRef.current ||
       loading ||
       phase !== "chatting" ||
+      audioStatus !== "idle" ||
       !session ||
       session.status !== "active" ||
       activeSessionIdRef.current !== session.id
@@ -511,6 +883,11 @@ export const TutorScreen = () => {
   };
 
   const handleNewSession = () => {
+    if (recordingRef.current) cancelAudioRecording();
+    Speech.stop().catch((error) =>
+      console.warn("Không thể dừng đọc phản hồi:", error?.message || error)
+    );
+    setIsSpeaking(false);
     activeSessionIdRef.current = null;
     startInFlightRef.current = false;
     sendInFlightRef.current = false;
@@ -529,6 +906,16 @@ export const TutorScreen = () => {
     setReplySuggestions([]);
     setSuggestionsError("");
     setSuggestionsLoading(false);
+    setAudioStatus("idle");
+    setVoiceNotice("");
+    setVoiceRetryAvailable(false);
+    if (audioRetryRef.current?.uri) {
+      FileSystem.deleteAsync(audioRetryRef.current.uri, { idempotent: true }).catch(
+        (error) =>
+          console.warn("Không thể xóa audio tạm:", error?.message || error)
+      );
+      audioRetryRef.current = null;
+    }
   };
 
   const renderMessage = ({ item }) => {
@@ -552,10 +939,7 @@ export const TutorScreen = () => {
             accessibilityLabel="Nghe đọc mẫu"
             onPress={() => {
               const sample = item.speechText || item.text;
-              if (sample) {
-                Speech.stop();
-                Speech.speak(sample, { language: "en-US", rate: 0.88 });
-              }
+              readTutorMessage(sample);
             }}
             className="mt-1 self-start flex-row items-center rounded-lg px-2 py-1"
           >
@@ -769,9 +1153,11 @@ export const TutorScreen = () => {
               <TouchableOpacity
                 accessibilityRole="button"
                 onPress={handleEnd}
-                disabled={ending || loading}
+                disabled={ending || loading || audioStatus !== "idle"}
                 className="flex-row items-center rounded-xl bg-red-50 px-3 py-2"
-                style={{ opacity: ending || loading ? 0.55 : 1 }}
+                style={{
+                  opacity: ending || loading || audioStatus !== "idle" ? 0.55 : 1,
+                }}
               >
                 <Ionicons name="stop-circle-outline" size={16} color={colors.danger} />
                 <Text className="ml-1 text-xs font-bold text-red-600">
@@ -904,6 +1290,33 @@ export const TutorScreen = () => {
                 </View>
               }
             />
+            {audioStatus !== "idle" || voiceNotice ? (
+              <View className="mx-3 mb-2 flex-row items-center rounded-xl border border-amber-100 bg-amber-50 px-3 py-2">
+                {audioStatus !== "idle" ? (
+                  <ActivityIndicator size="small" color={colors.warning} />
+                ) : null}
+                <Text className="ml-2 flex-1 text-xs leading-5 text-amber-800">
+                  {audioStatus === "recording"
+                    ? "Đang ghi âm... Nhấn mic để dừng và gửi (tối đa 12 giây)."
+                    : audioStatus === "sending"
+                      ? "Đang gửi audio và chờ Gia sư AI phản hồi..."
+                      : voiceNotice}
+                </Text>
+                {voiceRetryAvailable && audioStatus === "idle" ? (
+                  <TouchableOpacity
+                    onPress={() => {
+                      const retry = audioRetryRef.current;
+                      if (retry) handleAudioSend(retry.uri, retry.mimeType);
+                    }}
+                    className="ml-2 rounded-lg bg-amber-100 px-3 py-2"
+                  >
+                    <Text className="text-xs font-bold text-amber-800">
+                      Thử lại
+                    </Text>
+                  </TouchableOpacity>
+                ) : null}
+              </View>
+            ) : null}
             {loading ? (
               <View className="px-5 pb-3">
                 <View className="self-start rounded-2xl border border-slate-100 bg-white p-3">
@@ -933,13 +1346,77 @@ export const TutorScreen = () => {
                 value={inputText}
                 onChangeText={setInputText}
                 multiline
-                editable={!loading && !ending}
+                editable={!loading && !ending && audioStatus === "idle"}
               />
               <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel={
+                  autoReadReplies ? "Tắt đọc phản hồi tự động" : "Bật đọc phản hồi tự động"
+                }
+                accessibilityState={{ checked: autoReadReplies }}
+                onPress={() => {
+                  if (autoReadReplies) handleStopSpeaking();
+                  setAutoReadReplies((enabled) => !enabled);
+                }}
+                disabled={loading || ending}
+                className={`mr-2 h-11 w-10 items-center justify-center rounded-xl ${
+                  autoReadReplies ? "bg-emerald-50" : "bg-slate-100"
+                }`}
+              >
+                <Ionicons
+                  name={autoReadReplies ? "volume-high-outline" : "volume-mute-outline"}
+                  size={19}
+                  color={autoReadReplies ? colors.accent : colors.textMuted}
+                />
+              </TouchableOpacity>
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel="Dừng đọc"
+                onPress={handleStopSpeaking}
+                disabled={!isSpeaking}
+                className="mr-2 h-11 w-9 items-center justify-center rounded-xl bg-slate-100"
+                style={{ opacity: isSpeaking ? 1 : 0.45 }}
+              >
+                <Ionicons name="stop-circle-outline" size={19} color={colors.textMuted} />
+              </TouchableOpacity>
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel={
+                  audioStatus === "recording"
+                    ? "Dừng và gửi bản ghi"
+                    : "Ghi âm bằng micro"
+                }
+                onPress={handleMicrophone}
+                disabled={
+                  loading ||
+                  ending ||
+                  (audioStatus !== "idle" && audioStatus !== "recording")
+                }
+                className={`mr-2 h-11 w-11 items-center justify-center rounded-2xl ${
+                  audioStatus === "recording" ? "bg-red-500" : "bg-indigo-100"
+                }`}
+              >
+                <Ionicons
+                  name={audioStatus === "recording" ? "stop" : "mic-outline"}
+                  size={19}
+                  color={audioStatus === "recording" ? "#ffffff" : colors.primary}
+                />
+              </TouchableOpacity>
+              <TouchableOpacity
                 onPress={handleSend}
-                disabled={!inputText.trim() || loading || ending}
+                disabled={
+                  !inputText.trim() ||
+                  loading ||
+                  ending ||
+                  audioStatus !== "idle"
+                }
                 className="h-11 w-11 items-center justify-center rounded-2xl bg-emerald-600"
-                style={{ opacity: !inputText.trim() || loading || ending ? 0.45 : 1 }}
+                style={{
+                  opacity:
+                    !inputText.trim() || loading || ending || audioStatus !== "idle"
+                      ? 0.45
+                      : 1,
+                }}
               >
                 {loading ? (
                   <ActivityIndicator size="small" color="#ffffff" />

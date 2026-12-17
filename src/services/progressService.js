@@ -137,7 +137,8 @@ export const completeDailyChallenge = async (
   uid,
   dateKey,
   cefrLevel,
-  answers = []
+  answers = [],
+  fallbackChallenge = null
 ) => {
   if (!uid || uid === "guest_user") {
     throw new Error("Đăng nhập để lưu thử thách và nhận XP.");
@@ -156,10 +157,17 @@ export const completeDailyChallenge = async (
   const transaction = await runTransaction(
     challengeRef,
     (current) => {
-      const savedChallenge = normalizeDailyChallenge(current);
+      if (current?.completed === true) return;
+      const currentChallenge = normalizeDailyChallenge(current);
+      const fallback = normalizeDailyChallenge(fallbackChallenge);
+      const savedChallenge = currentChallenge || fallback;
       if (!savedChallenge || savedChallenge.completed) return;
       return {
+        ...(fallback || {}),
         ...savedChallenge,
+        dateKey,
+        cefrLevel:
+          savedChallenge.cefrLevel || fallback?.cefrLevel || cefrLevel,
         answers: normalizedAnswers,
         completed: true,
         completedAt: Date.now(),
@@ -168,16 +176,18 @@ export const completeDailyChallenge = async (
     { applyLocally: false }
   );
   const challenge = normalizeDailyChallenge(transaction.snapshot.val());
-  if (!challenge) {
+  if (!challenge || challenge.completed !== true) {
     throw new Error(
       "Không tìm thấy thử thách đã lưu. Hãy tải lại thử thách rồi thử lại."
     );
   }
-  if (!challenge.completed) {
-    throw new Error("Chưa thể ghi nhận hoàn thành. Vui lòng thử lại.");
-  }
 
-  return finalizeDailyChallenge(uid, dateKey, cefrLevel, challenge);
+  return finalizeDailyChallenge(
+    uid,
+    dateKey,
+    challenge.cefrLevel || cefrLevel,
+    challenge
+  );
 };
 
 export const getOrCreateWeeklyReport = async (
