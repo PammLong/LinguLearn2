@@ -480,6 +480,192 @@ export const evaluateTutorSession = (
   cefrLevel = "B1"
 ) => analyzeTutorConversation(topic, userMessages, cefrLevel);
 
+export const evaluateSpeakingPractice = async (transcript, cefrLevel = "B1") => {
+  const text = String(transcript || "").trim();
+  if (!text) throw new Error("Hãy nhập câu vừa luyện nói để nhận phản hồi.");
+
+  const prompt = `
+Bạn là trợ lý luyện nói tiếng Anh LinguLearn. Đánh giá câu tiếng Anh người học vừa luyện theo CEFR ${cefrLevel}.
+Nhận xét ngắn về độ tự nhiên, đưa câu sửa nếu cần và một gợi ý phát âm/trọng âm hữu ích dựa trên văn bản.
+Không khẳng định đã nghe âm thanh; chỉ đánh giá nội dung văn bản và gợi ý cách đọc.
+Trả JSON: {"naturalnessScore":8,"feedback":"...","correctedSentence":"...","pronunciationTip":"..."}
+`.trim();
+  const result = await requestGeminiJson(
+    prompt,
+    [{ role: "user", parts: [{ text }] }],
+    0.2
+  );
+  const score = Number(result.naturalnessScore);
+  if (!Number.isFinite(score)) {
+    throw new Error("AI chưa chấm được độ tự nhiên. Vui lòng thử lại.");
+  }
+  return {
+    naturalnessScore: Math.max(0, Math.min(10, score)),
+    feedback: typeof result.feedback === "string" ? result.feedback : "",
+    correctedSentence:
+      typeof result.correctedSentence === "string"
+        ? result.correctedSentence
+        : text,
+    pronunciationTip:
+      typeof result.pronunciationTip === "string"
+        ? result.pronunciationTip
+        : "",
+  };
+};
+
+export const respondToTutorAudio = async ({
+  audioBase64,
+  mimeType,
+  topic,
+  history = [],
+  cefrLevel = "B1",
+  weaknessProfile = null,
+}) => {
+  const supportedMimeTypes = ["audio/mp4", "audio/webm", "audio/aac", "audio/wav"];
+  if (
+    typeof audioBase64 !== "string" ||
+    !audioBase64.trim() ||
+    !supportedMimeTypes.includes(mimeType)
+  ) {
+    throw new Error("Bản ghi âm không hợp lệ. Hãy ghi âm lại rồi thử gửi.");
+  }
+
+  const weaknessContext = formatWeaknessContext(weaknessProfile);
+  const prompt = `
+Bạn là Gia sư AI LinguLearn, đang trò chuyện bằng tiếng Anh về "${topic || "giao tiếp hằng ngày"}".
+Trình độ người học là CEFR ${cefrLevel}: ${cefrGuidance(cefrLevel)}
+${weaknessContext ? `Khi phù hợp, chú ý củng cố các điểm yếu: ${weaknessContext}` : ""}
+Nghe audio cuối cùng của người học và:
+1. Chép chính xác câu tiếng Anh người học nói vào transcript.
+2. Trả lời ngắn gọn bằng tiếng Anh, tự nhiên, tiếp nối hội thoại và đặt một câu hỏi ngắn để duy trì trò chuyện.
+3. Nếu có lỗi, đưa câu sửa ngắn vào correctedGrammar và giải thích ngắn bằng tiếng Việt; nếu câu ổn, để cả hai trường rỗng.
+Không tự bịa transcript nếu không nghe rõ. Trả JSON: {"transcript":"...","reply":"...","correctedGrammar":"","explanation":""}
+`.trim();
+  const contents = toGeminiContents([
+    ...(topic
+      ? [{ role: "user", text: `We are practicing English about "${topic}".` }]
+      : []),
+    ...history,
+  ]);
+  const audioParts = [
+    { text: "Transcribe and respond to this short English voice message." },
+    { inlineData: { mimeType, data: audioBase64 } },
+  ];
+  const lastContent = contents[contents.length - 1];
+  if (lastContent?.role === "user") {
+    lastContent.parts.push(...audioParts);
+  } else {
+    contents.push({ role: "user", parts: audioParts });
+  }
+
+  const result = await requestGeminiJson(prompt, contents, 0.4);
+  const transcript =
+    typeof result.transcript === "string" ? result.transcript.trim() : "";
+  const reply = typeof result.reply === "string" ? result.reply.trim() : "";
+  if (!transcript) {
+    throw new Error("Gia sư chưa nghe rõ câu nói. Hãy ghi âm lại gần micro hơn.");
+  }
+  if (!reply) {
+    throw new Error("Gia sư AI chưa tạo được phản hồi. Vui lòng thử lại.");
+  }
+
+  return {
+    transcript,
+    reply,
+    correctedGrammar:
+      typeof result.correctedGrammar === "string"
+        ? result.correctedGrammar.trim()
+        : "",
+    explanation:
+      typeof result.explanation === "string" ? result.explanation.trim() : "",
+  };
+};
+
+export const generateDailyChallenge = async (
+  cefrLevel = "B1",
+  weakTopics = []
+) => {
+  const weaknessContext = Array.isArray(weakTopics)
+    ? weakTopics
+        .slice(0, 3)
+        .map((item) => `${item.type || item} (${item.count || 0})`)
+        .join(", ")
+    : "";
+  const prompt = `
+Tạo đúng 3 câu trắc nghiệm tiếng Anh ngắn cho thử thách học 3 phút.
+CEFR ${cefrLevel}: ${cefrGuidance(cefrLevel)}
+${weaknessContext ? `Ưu tiên các điểm yếu: ${weaknessContext}.` : ""}
+Mỗi câu có prompt, đúng 4 options là chuỗi, correctAnswer trùng một lựa chọn, explanation ngắn bằng tiếng Việt.
+Trả JSON: {"questions":[{"prompt":"...","options":["...","...","...","..."],"correctAnswer":"...","explanation":"..."}]}
+`.trim();
+  const result = await requestGeminiJson(
+    prompt,
+    [{ role: "user", parts: [{ text: "Tạo thử thách hôm nay." }] }],
+    0.3
+  );
+  const questions = Array.isArray(result.questions) ? result.questions : [];
+  if (questions.length !== 3) {
+    throw new Error("AI chưa tạo đủ 3 câu thử thách. Vui lòng thử lại.");
+  }
+  return questions.map((question, index) => {
+    const options = Array.isArray(question.options)
+      ? question.options.filter((option) => typeof option === "string")
+      : [];
+    const promptText = String(question.prompt || "").trim();
+    const correctAnswer = String(question.correctAnswer || "").trim();
+    if (
+      !promptText ||
+      options.length !== 4 ||
+      !options.includes(correctAnswer)
+    ) {
+      throw new Error(`Câu thử thách ${index + 1} chưa đúng định dạng.`);
+    }
+    return {
+      id: `daily-${index + 1}`,
+      prompt: promptText,
+      options,
+      correctAnswer,
+      explanation:
+        typeof question.explanation === "string" ? question.explanation : "",
+    };
+  });
+};
+
+export const generateWeeklyProgressReport = async ({
+  weeklyXp = 0,
+  streak = 0,
+  cefrLevel = "A1",
+  weakTopics = [],
+}) => {
+  const prompt = `
+Bạn là cố vấn học tập LinguLearn. Viết báo cáo tuần ngắn gọn, tích cực nhưng thực tế dựa trên dữ liệu:
+XP tuần: ${Number(weeklyXp) || 0}; chuỗi học hiện tại: ${Number(streak) || 0} ngày; CEFR: ${cefrLevel};
+điểm yếu: ${JSON.stringify(Array.isArray(weakTopics) ? weakTopics.slice(0, 5) : [])}.
+Không tự suy diễn dữ liệu chưa có. Trả JSON: {"summary":"...","strengths":["..."],"focusSuggestions":["..."],"nextWeekGoal":"..."}.
+`.trim();
+  const result = await requestGeminiJson(
+    prompt,
+    [{ role: "user", parts: [{ text: "Tạo báo cáo tiến độ tuần." }] }],
+    0.3
+  );
+  if (typeof result.summary !== "string" || !result.summary.trim()) {
+    throw new Error("AI chưa tạo được báo cáo tuần. Vui lòng thử lại.");
+  }
+  return {
+    summary: result.summary.trim(),
+    strengths: Array.isArray(result.strengths)
+      ? result.strengths.filter((item) => typeof item === "string").slice(0, 3)
+      : [],
+    focusSuggestions: Array.isArray(result.focusSuggestions)
+      ? result.focusSuggestions
+          .filter((item) => typeof item === "string")
+          .slice(0, 3)
+      : [],
+    nextWeekGoal:
+      typeof result.nextWeekGoal === "string" ? result.nextWeekGoal : "",
+  };
+};
+
 export const gradeTranslations = async (
   input,
   cefrLevel = "B1"

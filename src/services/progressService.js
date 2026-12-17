@@ -2,6 +2,7 @@ import { auth, database } from "./firebaseConfig";
 import {
   ref,
   get,
+  set,
   update,
   onValue,
   runTransaction,
@@ -15,6 +16,213 @@ const CEFR_XP_MULTIPLIERS = {
   B1: 1.5,
   B2: 1.8,
   C1: 2.2,
+};
+
+const dailyChallengeRequests = new Map();
+const weeklyReportRequests = new Map();
+
+export const getLocalDateKey = (date = new Date()) => {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+};
+
+const normalizeIndexedValues = (value) => {
+  if (Array.isArray(value)) return value;
+  if (!value || typeof value !== "object") return [];
+
+  const keys = Object.keys(value);
+  if (!keys.every((key) => /^(0|[1-9]\d*)$/.test(key))) return [];
+  return keys
+    .sort((first, second) => Number(first) - Number(second))
+    .map((key) => value[key]);
+};
+
+const normalizeDailyChallenge = (value) => {
+  if (!value || typeof value !== "object") return null;
+
+  const questions = normalizeIndexedValues(value.questions).map((question) => {
+    if (!question || typeof question !== "object" || Array.isArray(question)) {
+      return null;
+    }
+    return {
+      ...question,
+      options: normalizeIndexedValues(question.options),
+    };
+  });
+  if (
+    questions.length !== 3 ||
+    questions.some(
+      (question) =>
+        !question ||
+        typeof question.prompt !== "string" ||
+        !question.prompt.trim() ||
+        question.options.length !== 4
+    )
+  ) {
+    return null;
+  }
+
+  return { ...value, questions };
+};
+
+const awardDailyChallengeXp = async (uid, dateKey, cefrLevel) => {
+  await updateUserProgress(uid, 30, {
+    sourceId: `daily-challenge-${dateKey}`,
+    cefrLevel,
+  });
+  await update(ref(database), {
+    [`dailyChallenge/${uid}/${dateKey}/xpAwarded`]: true,
+  });
+};
+
+const finalizeDailyChallenge = async (uid, dateKey, cefrLevel, challenge) => {
+  if (!challenge.completed || challenge.xpAwarded === true) return challenge;
+  await awardDailyChallengeXp(uid, dateKey, cefrLevel);
+  return { ...challenge, xpAwarded: true };
+};
+
+export const getOrCreateDailyChallenge = async (
+  uid,
+  dateKey,
+  cefrLevel,
+  weakTopics,
+  generateQuestions
+) => {
+  if (!uid || uid === "guest_user") return null;
+  const requestKey = `${uid}:${dateKey}`;
+  if (dailyChallengeRequests.has(requestKey)) {
+    return dailyChallengeRequests.get(requestKey);
+  }
+
+  const request = (async () => {
+    const challengeRef = ref(database, `dailyChallenge/${uid}/${dateKey}`);
+    const existing = normalizeDailyChallenge((await get(challengeRef)).val());
+    if (existing) {
+      return finalizeDailyChallenge(uid, dateKey, cefrLevel, existing);
+    }
+
+    const questions = await generateQuestions(cefrLevel, weakTopics);
+    if (!Array.isArray(questions) || questions.length !== 3) {
+      throw new Error("Thử thách cần có đúng 3 câu hỏi.");
+    }
+    const challenge = {
+      dateKey,
+      cefrLevel,
+      questions,
+      completed: false,
+      createdAt: Date.now(),
+    };
+    const transaction = await runTransaction(
+      challengeRef,
+      (current) => (normalizeDailyChallenge(current) ? undefined : challenge),
+      { applyLocally: false }
+    );
+    const savedChallenge = normalizeDailyChallenge(transaction.snapshot.val());
+    if (!savedChallenge) {
+      throw new Error("Không thể lưu thử thách hôm nay. Vui lòng tải lại.");
+    }
+    return finalizeDailyChallenge(uid, dateKey, cefrLevel, savedChallenge);
+  })();
+  dailyChallengeRequests.set(requestKey, request);
+  try {
+    return await request;
+  } finally {
+    dailyChallengeRequests.delete(requestKey);
+  }
+};
+
+export const completeDailyChallenge = async (
+  uid,
+  dateKey,
+  cefrLevel,
+  answers = [],
+  fallbackChallenge = null
+) => {
+  if (!uid || uid === "guest_user") {
+    throw new Error("Đăng nhập để lưu thử thách và nhận XP.");
+  }
+  const normalizedAnswers = normalizeIndexedValues(answers);
+  if (
+    normalizedAnswers.length !== 3 ||
+    normalizedAnswers.some(
+      (answer) => typeof answer !== "string" || !answer.trim()
+    )
+  ) {
+    throw new Error("Hãy trả lời đủ 3 câu trước khi hoàn thành thử thách.");
+  }
+
+  const challengeRef = ref(database, `dailyChallenge/${uid}/${dateKey}`);
+  const transaction = await runTransaction(
+    challengeRef,
+    (current) => {
+      if (current?.completed === true) return;
+      const currentChallenge = normalizeDailyChallenge(current);
+      const fallback = normalizeDailyChallenge(fallbackChallenge);
+      const savedChallenge = currentChallenge || fallback;
+      if (!savedChallenge || savedChallenge.completed) return;
+      return {
+        ...(fallback || {}),
+        ...savedChallenge,
+        dateKey,
+        cefrLevel:
+          savedChallenge.cefrLevel || fallback?.cefrLevel || cefrLevel,
+        answers: normalizedAnswers,
+        completed: true,
+        completedAt: Date.now(),
+      };
+    },
+    { applyLocally: false }
+  );
+  const challenge = normalizeDailyChallenge(transaction.snapshot.val());
+  if (!challenge || challenge.completed !== true) {
+    throw new Error(
+      "Không tìm thấy thử thách đã lưu. Hãy tải lại thử thách rồi thử lại."
+    );
+  }
+
+  return finalizeDailyChallenge(
+    uid,
+    dateKey,
+    challenge.cefrLevel || cefrLevel,
+    challenge
+  );
+};
+
+export const getOrCreateWeeklyReport = async (
+  uid,
+  weekKey,
+  reportData,
+  generateReport
+) => {
+  if (!uid || uid === "guest_user") {
+    throw new Error("Đăng nhập để lưu báo cáo tiến độ tuần.");
+  }
+  const requestKey = `${uid}:${weekKey}`;
+  if (weeklyReportRequests.has(requestKey)) {
+    return weeklyReportRequests.get(requestKey);
+  }
+
+  const request = (async () => {
+    const reportRef = ref(database, `weeklyReports/${uid}/${weekKey}`);
+    const existing = (await get(reportRef)).val();
+    if (existing?.report?.summary) return existing.report;
+
+    const report = await generateReport(reportData);
+    await set(reportRef, {
+      report,
+      generatedAt: Date.now(),
+      ...reportData,
+    });
+    return report;
+  })();
+  weeklyReportRequests.set(requestKey, request);
+  try {
+    return await request;
+  } finally {
+    weeklyReportRequests.delete(requestKey);
+  }
 };
 
 export const AVATAR_OPTIONS = [
@@ -37,13 +245,21 @@ export const FRAME_OPTIONS = [
 export const isCustomizationUnlocked = (item, stats = {}) => {
   if (!item?.unlockType) return true;
   if (item.unlockType === "level") {
-    return Number(stats.accountLevel || 1) >= (item.minLevel || 1);
+    const accountLevel = Number(stats.accountLevel);
+    return (
+      Number.isFinite(accountLevel) &&
+      accountLevel >= Math.max(1, Number(item.minLevel) || 1)
+    );
   }
   if (item.unlockType === "streak") {
-    return Number(stats.streakDays || 0) >= (item.minStreak || 1);
+    const streakDays = Number(stats.streakDays);
+    return (
+      Number.isFinite(streakDays) &&
+      streakDays >= Math.max(1, Number(item.minStreak) || 1)
+    );
   }
   if (item.unlockType === "weeklyRank1") {
-    return Boolean(stats.achievements?.weeklyRank1);
+    return stats.achievements?.weeklyRank1 === true;
   }
   return false;
 };
@@ -238,7 +454,7 @@ export const updateUserProgress = async (uid, earnedXp = 0, options = {}) => {
 
     return progress;
   } catch (error) {
-    console.error("Lỗi khi cập nhật XP người dùng:", error);
+    console.warn("Lỗi khi cập nhật XP người dùng:", error);
     throw error;
   }
 };
@@ -312,12 +528,12 @@ export const subscribeToUserProgress = (uid, callback) => {
             weeklyXpWeekKey: currentWeekKey,
           };
         }, { applyLocally: false }).catch((error) => {
-          console.error("Không thể reset XP tuần:", error);
+          console.warn("Không thể reset XP tuần:", error);
         });
       }
     },
     (error) => {
-      console.error("Lỗi khi lắng nghe userProgress:", error);
+      console.warn("Lỗi khi lắng nghe userProgress:", error);
     }
   );
 
@@ -421,7 +637,7 @@ export const subscribeToLearningStats = (uid, callback, onError) => {
           { applyLocally: false }
         ).catch((error) => {
           if (typeof onError === "function") onError(error);
-          else console.error("Không thể reset XP tuần:", error);
+          else console.warn("Không thể reset XP tuần:", error);
         });
       }
     },
@@ -566,7 +782,7 @@ export const subscribeToRecentExercises = (uid, callback, onError) => {
         emitRecentExercises();
       },
       (error) => {
-        console.error("Lỗi khi lắng nghe exercises gần nhất:", error);
+        console.warn("Lỗi khi lắng nghe exercises gần nhất:", error);
         if (typeof onError === "function") onError(error);
       }
     );

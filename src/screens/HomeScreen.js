@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useEffect } from "react";
+import React, { useState, useCallback, useEffect, useRef } from "react";
 import {
   View,
   Text,
@@ -16,6 +16,9 @@ import { auth, database } from "../services/firebaseConfig";
 import { useAuthStore } from "../store/useAuthStore";
 import {
   getCurrentISOWeekKey,
+  getLocalDateKey,
+  getOrCreateDailyChallenge,
+  completeDailyChallenge,
   subscribeToWeeklyLeaderboard,
   subscribeToUserProgress,
   subscribeToRecentExercises,
@@ -25,6 +28,7 @@ import {
   subscribeToLearnerMistakeProfile,
 } from "../services/learnerProfileService";
 import { getFirebaseSyncErrorMessage } from "../services/firebaseError";
+import { generateDailyChallenge } from "../services/aiService";
 import { Ionicons } from "@expo/vector-icons";
 import {
   AppCard,
@@ -56,7 +60,9 @@ export const HomeScreen = () => {
   const currentLevel = useAuthStore((state) => state.currentLevel);
   const logoutStore = useAuthStore((state) => state.logout);
   const currentUser = auth.currentUser || storeUser;
-  const uid = currentUser?.uid || "guest_user";
+  const uid = auth.currentUser?.uid || storeUser?.uid || "guest_user";
+  const dailyLoadKeyRef = useRef("");
+  const dailyCompletionRef = useRef(false);
 
   // Lấy tên hiển thị hoặc trích xuất từ email
   const displayName =
@@ -90,6 +96,28 @@ export const HomeScreen = () => {
   });
   const [avatarId, setAvatarId] = useState(storeUser?.avatarId || "initial");
   const [frameId, setFrameId] = useState(storeUser?.frameId || "default");
+  const [mistakeProfileReady, setMistakeProfileReady] = useState(false);
+  const [dailyChallenge, setDailyChallenge] = useState(null);
+  const [dailyDateKey, setDailyDateKey] = useState(() => getLocalDateKey());
+  const [dailyChallengeLoading, setDailyChallengeLoading] = useState(false);
+  const [dailyChallengeError, setDailyChallengeError] = useState("");
+  const [dailyChallengeRetry, setDailyChallengeRetry] = useState(0);
+  const [dailyQuestionIndex, setDailyQuestionIndex] = useState(0);
+  const [dailyAnswer, setDailyAnswer] = useState("");
+  const [dailyAnswers, setDailyAnswers] = useState([]);
+  const [dailyChallengeBusy, setDailyChallengeBusy] = useState(false);
+
+  useEffect(() => {
+    dailyLoadKeyRef.current = "";
+    setMistakeProfile({ counts: {}, examples: {} });
+    setMistakeProfileReady(false);
+    setDailyChallenge(null);
+    setDailyChallengeError("");
+    setDailyChallengeLoading(false);
+    setDailyQuestionIndex(0);
+    setDailyAnswer("");
+    setDailyAnswers([]);
+  }, [uid]);
 
   useEffect(() => {
     if (storeUser?.avatarId) setAvatarId(storeUser.avatarId);
@@ -112,8 +140,12 @@ export const HomeScreen = () => {
   useEffect(() => {
     const intervalId = setInterval(() => {
       const currentWeek = getCurrentISOWeekKey();
+      const currentDate = getLocalDateKey();
       setLeaderboardWeekKey((previousWeek) =>
         previousWeek === currentWeek ? previousWeek : currentWeek
+      );
+      setDailyDateKey((previousDate) =>
+        previousDate === currentDate ? previousDate : currentDate
       );
     }, 60000);
     return () => clearInterval(intervalId);
@@ -166,8 +198,14 @@ export const HomeScreen = () => {
       );
       const unsubscribeMistakes = subscribeToLearnerMistakeProfile(
         uid,
-        setMistakeProfile,
-        (error) => console.error("Không thể tải thống kê lỗi:", error)
+        (profile) => {
+          setMistakeProfile(profile);
+          setMistakeProfileReady(true);
+        },
+        (error) => {
+          console.warn("Không thể tải thống kê lỗi:", error);
+          setMistakeProfileReady(true);
+        }
       );
 
       return () => {
@@ -177,6 +215,97 @@ export const HomeScreen = () => {
       };
     }, [uid, historyRetry, leaderboardWeekKey])
   );
+
+  useEffect(() => {
+    if (!mistakeProfileReady) return;
+    if (!uid || uid === "guest_user") return;
+    const dateKey = dailyDateKey;
+    const requestKey = `${uid}/${dateKey}/${dailyChallengeRetry}`;
+    if (dailyLoadKeyRef.current === requestKey) return;
+    dailyLoadKeyRef.current = requestKey;
+    setDailyChallenge(null);
+    setDailyChallengeLoading(true);
+    setDailyChallengeError("");
+    setDailyQuestionIndex(0);
+    setDailyAnswer("");
+    setDailyAnswers([]);
+
+    const weakTopics = Object.entries(mistakeProfile.counts || {})
+      .filter(([, count]) => Number(count) > 0)
+      .sort((first, second) => Number(second[1]) - Number(first[1]))
+      .slice(0, 3)
+      .map(([type, count]) => ({ type, count }));
+
+    getOrCreateDailyChallenge(
+      uid,
+      dateKey,
+      currentLevel,
+      weakTopics,
+      generateDailyChallenge
+    )
+      .then((challenge) => {
+        if (dailyLoadKeyRef.current !== requestKey) return;
+        setDailyChallenge(challenge);
+      })
+      .catch((error) => {
+        if (dailyLoadKeyRef.current !== requestKey) return;
+        setDailyChallengeError(error.message || "Chưa tải được thử thách hôm nay.");
+      })
+      .finally(() => {
+        if (dailyLoadKeyRef.current === requestKey) {
+          setDailyChallengeLoading(false);
+        }
+      });
+  }, [uid, currentLevel, mistakeProfileReady, dailyChallengeRetry, dailyDateKey]);
+
+  const handleDailyChallengeReload = () => {
+    dailyLoadKeyRef.current = "";
+    setDailyChallenge(null);
+    setDailyChallengeError("");
+    setDailyChallengeLoading(true);
+    setDailyQuestionIndex(0);
+    setDailyAnswer("");
+    setDailyAnswers([]);
+    setDailyChallengeRetry((value) => value + 1);
+  };
+
+  const handleDailyChallengeNext = async () => {
+    if (!dailyAnswer || dailyChallengeBusy || dailyChallenge?.completed) return;
+    const nextAnswers = [...dailyAnswers, dailyAnswer];
+    if (dailyQuestionIndex < 2) {
+      setDailyAnswers(nextAnswers);
+      setDailyAnswer("");
+      setDailyQuestionIndex((index) => index + 1);
+      return;
+    }
+
+    if (dailyCompletionRef.current) return;
+    const challengeUid = uid;
+    const dateKey = dailyDateKey;
+    const fallbackChallenge = dailyChallenge;
+    dailyCompletionRef.current = true;
+    setDailyChallengeBusy(true);
+    setDailyChallengeError("");
+    try {
+      const completed = await completeDailyChallenge(
+        challengeUid,
+        dateKey,
+        currentLevel,
+        nextAnswers,
+        fallbackChallenge
+      );
+      setDailyChallenge(completed);
+      setDailyAnswers(nextAnswers);
+      setDailyAnswer("");
+    } catch (error) {
+      setDailyChallengeError(
+        error.message || "Chưa thể ghi nhận phần thưởng. Hãy thử lại."
+      );
+    } finally {
+      dailyCompletionRef.current = false;
+      setDailyChallengeBusy(false);
+    }
+  };
 
   // Xử lý đăng xuất tài khoản
   const handleLogout = () => {
@@ -189,7 +318,7 @@ export const HomeScreen = () => {
           try {
             await signOut(auth);
           } catch (error) {
-            console.error("Lỗi đăng xuất Firebase:", error);
+            console.warn("Lỗi đăng xuất Firebase:", error);
           }
           if (logoutStore) {
             logoutStore();
@@ -329,6 +458,134 @@ export const HomeScreen = () => {
               </Text>
             </View>
           </View>
+        </AppCard>
+
+        <SectionHeader
+          title="Thử thách 3 phút"
+          actionLabel={`CEFR ${currentLevel}`}
+        />
+        <AppCard style={{ marginBottom: spacing.lg }}>
+          {dailyChallengeLoading ? (
+            <View>
+              <View className="mb-3 h-4 w-3/4 rounded-full bg-slate-100" />
+              <View className="h-10 rounded-xl bg-slate-100" />
+            </View>
+          ) : uid === "guest_user" ? (
+            <EmptyStateView
+              icon="time-outline"
+              title="Đăng nhập để tham gia"
+              description="Thử thách hằng ngày được lưu theo tài khoản và thưởng 30 XP."
+              style={{ paddingVertical: spacing.sm }}
+            />
+          ) : dailyChallengeError && !dailyChallenge ? (
+            <View>
+              <Text className="text-sm leading-5 text-amber-700">
+                {dailyChallengeError}
+              </Text>
+              <AppButton
+                title="Thử tải lại"
+                icon="refresh-outline"
+                variant="secondary"
+                onPress={handleDailyChallengeReload}
+                style={{ alignSelf: "flex-start", marginTop: spacing.sm }}
+              />
+            </View>
+          ) : dailyChallenge?.completed ? (
+            <View className="flex-row items-center">
+              <IconBadge icon="checkmark-circle-outline" tone="success" />
+              <View className="ml-3 flex-1">
+                <Text className="text-sm font-bold text-slate-800">
+                  Đã hoàn thành thử thách hôm nay
+                </Text>
+                <Text className="mt-1 text-xs text-emerald-700">
+                  +30 XP đã được cộng vào tiến độ của bạn.
+                </Text>
+              </View>
+            </View>
+          ) : dailyChallenge?.questions?.[dailyQuestionIndex] ? (
+            <View>
+              <View className="mb-2 flex-row items-center justify-between">
+                <Text className="text-xs font-bold text-slate-500">
+                  CÂU {dailyQuestionIndex + 1} / 3
+                </Text>
+                <Text className="text-xs font-semibold text-amber-600">
+                  Hoàn thành nhận +30 XP
+                </Text>
+              </View>
+              <Text className="mb-3 text-sm font-bold leading-5 text-slate-800">
+                {dailyChallenge.questions[dailyQuestionIndex].prompt}
+              </Text>
+              {dailyChallenge.questions[dailyQuestionIndex].options.map(
+                (option) => (
+                  <TouchableOpacity
+                    key={option}
+                    onPress={() => setDailyAnswer(option)}
+                    disabled={dailyChallengeBusy}
+                    style={{
+                      paddingHorizontal: spacing.md,
+                      paddingVertical: spacing.sm,
+                      borderRadius: 12,
+                      borderWidth: 1,
+                      borderColor:
+                        dailyAnswer === option ? colors.primary : colors.border,
+                      backgroundColor:
+                        dailyAnswer === option
+                          ? colors.primaryLight
+                          : colors.surface,
+                      marginBottom: spacing.xs,
+                    }}
+                  >
+                    <Text
+                      className={`text-xs ${
+                        dailyAnswer === option
+                          ? "font-bold text-indigo-700"
+                          : "text-slate-700"
+                      }`}
+                    >
+                      {option}
+                    </Text>
+                  </TouchableOpacity>
+                )
+              )}
+              {dailyChallengeError ? (
+                <View className="mb-2">
+                  <Text className="text-xs text-amber-700">
+                    {dailyChallengeError}
+                  </Text>
+                  <AppButton
+                    title="Tải lại trạng thái"
+                    icon="refresh-outline"
+                    variant="secondary"
+                    onPress={handleDailyChallengeReload}
+                    style={{ alignSelf: "flex-start", marginTop: spacing.xs }}
+                  />
+                </View>
+              ) : null}
+              <AppButton
+                title={
+                  dailyChallengeBusy
+                    ? "Đang lưu..."
+                    : dailyQuestionIndex === 2
+                      ? "Hoàn thành thử thách"
+                      : "Câu tiếp theo"
+                }
+                icon="arrow-forward"
+                onPress={handleDailyChallengeNext}
+                disabled={!dailyAnswer || dailyChallengeBusy}
+                loading={dailyChallengeBusy}
+                style={{ marginTop: spacing.sm }}
+              />
+            </View>
+          ) : (
+            <EmptyStateView
+              icon="time-outline"
+              title="Thử thách chưa sẵn sàng"
+              description="Tải lại để tạo 3 câu luyện tập ngắn cho hôm nay."
+              actionLabel="Tạo thử thách"
+              onAction={handleDailyChallengeReload}
+              style={{ paddingVertical: spacing.sm }}
+            />
+          )}
         </AppCard>
 
         <SectionHeader
